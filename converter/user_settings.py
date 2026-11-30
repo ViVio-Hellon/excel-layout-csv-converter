@@ -26,7 +26,7 @@ from . import app_config
 
 #: 画面から変えられる項目。**表示名の出どころもここ1つ**
 FIELDS = ("input_dir", "output_dir", "line", "ref_dir", "stop_csv",
-          "plate_dir", "report_db", "log_dir")
+          "plate_dir", "report_db", "flash_dir", "log_dir")
 
 LABELS = {
     "input_dir": "入力フォルダ",
@@ -36,6 +36,7 @@ LABELS = {
     "stop_csv": "停止内訳CSVの置き場所",
     "plate_dir": "板データ参照パス",
     "report_db": "共有の日報データ",
+    "flash_dir": "ライン速報の置き場所",
     "log_dir": "ログの置き場所",
 }
 
@@ -66,6 +67,10 @@ class Settings:
     #: ── 日報管理ツールの各端末が「共有へ保存」で送っている先そのものです
     #: (控え(LocalBackup)ではありません)。空なら読みません
     report_db: str = ""
+    #: ライン速報の置き場所(`<ここ>\<ライン>.json`)。**日報管理ツールの
+    #: 設定「ライン速報の置き場所」と同じところ**を指します ── あちらが
+    #: 直を保存するたびに書き、こちらは読むだけです。空なら出しません
+    flash_dir: str = ""
     #: ログの置き場所(空ならローカル領域の `logs`)。**書けなければ戻します**
     log_dir: str = ""
 
@@ -150,7 +155,8 @@ def stop_csv_path(settings: Settings) -> Path | None:
 def describe_paths(settings: Settings) -> list[dict]:
     """1項目ずつ、**どこを指していて、そこはあるのか**を返す。"""
     found: list[dict] = []
-    for key in ("input_dir", "output_dir", "ref_dir", "plate_dir", "log_dir"):
+    for key in ("input_dir", "output_dir", "ref_dir", "plate_dir",
+                "flash_dir", "log_dir"):
         text = getattr(settings, key)
         item = {"key": key, "label": LABELS[key], "text": text,
                 "resolved": "", "exists": False, "note": ""}

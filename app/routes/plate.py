@@ -18,8 +18,8 @@ from __future__ import annotations
 from datetime import date, timedelta
 from pathlib import Path
 
-from converter import (plate_graph, plate_lot, plate_out, plate_paper,
-                       plate_source, report_db, user_settings)
+from converter import (flash_report, plate_graph, plate_lot, plate_out,
+                       plate_paper, plate_source, report_db, user_settings)
 from converter.logging_utils import get_logger
 
 from . import Blueprint, Request, Response, json_response, refuse
@@ -341,3 +341,31 @@ def paper(request: Request) -> Response:
     log.info("日報を開きました: %s", path)
     return json_response({"ok": True, "path": str(path), "name": path.name,
                           "message": f"{path.name} を開きました"})
+
+
+@bp.get("/api/flash")
+def flash(request: Request) -> Response:
+    r"""ライン速報 ── 日報管理ツールが書いた「いまの枚数」を読んで返す。
+
+    **読むだけ**です(書くのはあちら)。置き場所が未設定なら、そう言って
+    終わります ── 板集計の頭に出すもので、無くても板集計は使えます。
+
+    画面は何秒かおきに引きます。**重い仕事にしません** ── 読むのは
+    ラインの数ぶんの小さなJSONだけです。
+    """
+    del request
+    settings = user_settings.load()
+    if not settings.flash_dir:
+        return json_response({"ok": False, "dir": "", "lines": [],
+                              "problem": "ライン速報の置き場所が未設定です"
+                                         "(設定タブで指定してください)"})
+    try:
+        base = user_settings.resolve(settings.flash_dir)
+    except ValueError as exc:
+        return json_response({"ok": False, "dir": settings.flash_dir,
+                              "lines": [], "problem": str(exc)})
+    found, problem = flash_report.read(base)
+    return json_response({"ok": not problem, "dir": str(base),
+                          "problem": problem,
+                          "stale_minutes": flash_report.STALE_MINUTES,
+                          "lines": [one.as_dict() for one in found]})

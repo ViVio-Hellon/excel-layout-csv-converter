@@ -174,6 +174,27 @@
   <!-- 板集計タブ -------------------------------------------------- -->
   <div class="panel" id="panel-plate" role="tabpanel">
 
+    <section class="card" id="flash-card">
+      <div class="card-head">
+        <h2>速報</h2>
+        <p>日報管理ツールが<b>直を保存するたび</b>に書いている
+           「いまの枚数」を、そのまま出します
+           (<code>&lt;ライン速報の置き場所&gt;\&lt;ライン&gt;.json</code>)。
+           <b>読むだけ</b>で、書くのは向こうです ── 集計CSVは直が
+           終わってから出るので、<b>途中の様子はここでしか分かりません</b>。</p>
+      </div>
+
+      <div class="notice warn" id="flash-problem" hidden></div>
+      <div class="flash-lines" id="flash-lines"></div>
+      <p class="hint">読んだところ: <span id="flash-dir"></span>　
+        <span id="flash-at"></span>
+        <button id="flash-reload" class="ghost">いま読み直す</button></p>
+      <p class="hint"><b>何分前の数字か</b>を必ず添えています ── 速報は
+        止まっていても同じ顔をしているので(共有が切れた・そのラインが
+        今日は動いていない)、数字だけでは今のものか分かりません。
+        <b id="flash-stale">90</b> 分より古いものには印を付けます。</p>
+    </section>
+
     <section class="card">
       <div class="card-head">
         <h2>読むところ</h2>
@@ -368,6 +389,16 @@
           <b>集計から除いた作業者のページ</b>も、紙を出していないページも
           入っています。空なら集計明細CSVと紙で探します。
           <b>Access(.accdb)は読みません</b>(向こうも読みません)。</span>
+      </label>
+      <label class="field wide">
+        <span class="label">ライン速報の置き場所<em>任意</em></span>
+        <input type="text" id="flash_dir" spellcheck="false"
+               placeholder="例: \\共有\速報">
+        <span class="hint" id="hint-flash_dir"></span>
+        <span class="hint"><b>日報管理ツールの設定「ライン速報の置き場所」と
+          同じところ</b>を指してください。向こうが直を保存するたびに
+          <code>&lt;ライン&gt;.json</code> を書き、こちらは<b>読むだけ</b>です
+          ── 板集計タブの頭に「速報」として出ます。空なら出しません。</span>
       </label>
       <label class="field wide">
         <span class="label">ログの置き場所<em>任意</em></span>

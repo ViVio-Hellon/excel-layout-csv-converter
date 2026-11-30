@@ -176,11 +176,43 @@ class LotSearchScreenTests(unittest.TestCase):
                         HTML.index('id="lot-run"'))
 
 
+class FlashTests(unittest.TestCase):
+    r"""ライン速報(板集計タブの頭)
+
+    日報管理ツールが**直を保存するたび**に書く `<ライン>.json` を読んで
+    出します。**読むだけ**で、書くのは向こうです。
+    """
+
+    def test_出し場所と操作がある(self) -> None:
+        for name in ("flash-card", "flash-lines", "flash-problem",
+                     "flash-dir", "flash-at", "flash-reload", "flash-stale"):
+            self.assertIn(f'id="{name}"', HTML, name)
+        # **板集計タブの中**、しかも「読むところ」より前(頭に出します)
+        at_panel = HTML.index('id="panel-plate"')
+        at_flash = HTML.index('id="flash-card"')
+        at_read = HTML.index("読むところ")
+        self.assertLess(at_panel, at_flash)
+        self.assertLess(at_flash, at_read)
+
+    def test_見ているあいだだけ読み直す(self) -> None:
+        js = (JS_DIR / "views" / "flash.js").read_text(encoding="utf-8")
+        self.assertIn('event.detail === "plate"', js)
+        self.assertIn("document.hidden", js)
+        self.assertIn("clearInterval", js)
+        # **何分前か**を必ず出します(止まった数字を今の数字と読み違えない)
+        self.assertIn("age_text", js)
+        self.assertIn("止まっているかも", js)
+
+    def test_配線はタブより先(self) -> None:
+        js = (JS_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertLess(js.index("flash.wire()"), js.index("tabs.wire()"))
+
+
 class FieldTests(unittest.TestCase):
     def test_パスの欄は横いっぱい(self) -> None:
         """共有の道は長いので、2列に並べると先が見えません。"""
         for key in ("input_dir", "output_dir", "ref_dir", "stop_csv",
-                    "plate_dir", "log_dir"):
+                    "plate_dir", "report_db", "flash_dir", "log_dir"):
             at = HTML.index(f'id="{key}"')
             opened = HTML.rindex('<label class="field', 0, at)
             self.assertIn("wide", HTML[opened:at], f"{key} の欄が広くありません")

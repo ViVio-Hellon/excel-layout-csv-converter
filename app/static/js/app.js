@@ -14,6 +14,7 @@ import * as tabs from "./tabs.js";
 import * as toast from "./toast.js";
 import * as settings from "./views/settings.js";
 import * as input from "./views/input.js";
+import * as flash from "./views/flash.js";
 import * as plate from "./views/plate.js";
 import * as job from "./views/job.js";
 
@@ -32,7 +33,7 @@ async function boot() {
 
   wireShell();
   await Promise.all([settings.wire(), input.wire(), job.wire(),
-                     plate.wire()]);
+                     plate.wire(), flash.wire()]);
   // **タブは最後に配線します。** `tabs.wire()` は「いまのタブ」を知らせる
   // ので、先に呼ぶと**誰も聞いていないうちに知らせが飛びます** ── 板集計を
   // はじめに出すようにしたとき、タブを一度も押さないとラインの一覧も期間も

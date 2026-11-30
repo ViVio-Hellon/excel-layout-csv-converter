@@ -206,3 +206,31 @@ tr.suspect .detail, tr.ng .detail { color: inherit; }
 /* ロットを探すの表。**折り返しません** ── 「2直」が2行になると、
  * 行が縦に伸びて目で追えなくなります(横は器がずれます) */
 #lot-table td, #lot-table th { white-space: nowrap; }
+
+/* ライン速報 ── 板集計タブの頭。**数字が大きく、古さが分かること** */
+.flash-lines {
+  display: grid; gap: 10px; margin: 10px 0;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+}
+.flash {
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 10px 12px; background: var(--bg); min-width: 0;
+}
+/* しばらく書かれていないものは**薄く・点線**に(今の数字と見分けるため) */
+.flash--stale { border-style: dashed; opacity: .62; }
+.flash__head { display: flex; justify-content: space-between; gap: 8px;
+  align-items: baseline; }
+.flash__head b { font-size: 15px; }
+.flash__when { font-size: 11px; color: var(--dim); }
+.flash__total {
+  font-size: 30px; font-weight: 700; line-height: 1.1; margin-top: 2px;
+  color: var(--accent); font-variant-numeric: tabular-nums;
+}
+.flash__unit { font-size: 12px; font-weight: 400; color: var(--dim);
+  margin-left: 4px; }
+.flash__now { font-size: 13px; margin-top: 2px; }
+.flash__diff { font-size: 12px; margin-top: 4px; font-weight: 600; }
+.flash__diff.ok { color: var(--ok); }
+.flash__diff.bad { color: var(--bad); }
+.flash__shifts { font-size: 11px; color: var(--dim); margin-top: 6px; }
+.flash__day { font-size: 11px; color: var(--dim); margin-top: 2px; }
