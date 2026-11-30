@@ -1,5 +1,5 @@
 /*
-  tabs.js — 変換 / 機側データ集計 / 板集計 / 設定
+  tabs.js — 変換 / 機側データ集計 / 板集計 / 速報 / 設定
 
   画面は1枚のままで、**やることだけ**を分けます。進捗・結果は共通です
   ── 走る仕事は一度に1つなので、どちらのタブから始めても同じ場所に
@@ -15,7 +15,7 @@
 const KEY = "xlcsv-tab";
 
 /** 出せるタブ。**ここに無い名前は受けません**(覚えていた字が古い場合) */
-const NAMES = ["convert", "tally", "plate", "settings"];
+const NAMES = ["convert", "tally", "plate", "flash", "settings"];
 
 /**
  * はじめて開いたときのタブ。

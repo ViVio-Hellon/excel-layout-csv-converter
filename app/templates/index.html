@@ -31,6 +31,8 @@
             role="tab" aria-selected="false">機側データ集計</button>
     <button class="tab on" id="tab-plate" data-tab="plate"
             role="tab" aria-selected="true">板集計</button>
+    <button class="tab" id="tab-flash" data-tab="flash"
+            role="tab" aria-selected="false">速報</button>
     <button class="tab" id="tab-settings" data-tab="settings"
             role="tab" aria-selected="false">設定</button>
   </nav>
@@ -174,27 +176,6 @@
   <!-- 板集計タブ -------------------------------------------------- -->
   <div class="panel" id="panel-plate" role="tabpanel">
 
-    <section class="card" id="flash-card">
-      <div class="card-head">
-        <h2>速報</h2>
-        <p>日報管理ツールが<b>直を保存するたび</b>に書いている
-           「いまの枚数」を、そのまま出します
-           (<code>&lt;ライン速報の置き場所&gt;\&lt;ライン&gt;.json</code>)。
-           <b>読むだけ</b>で、書くのは向こうです ── 集計CSVは直が
-           終わってから出るので、<b>途中の様子はここでしか分かりません</b>。</p>
-      </div>
-
-      <div class="notice warn" id="flash-problem" hidden></div>
-      <div class="flash-lines" id="flash-lines"></div>
-      <p class="hint">読んだところ: <span id="flash-dir"></span>　
-        <span id="flash-at"></span>
-        <button id="flash-reload" class="ghost">いま読み直す</button></p>
-      <p class="hint"><b>何分前の数字か</b>を必ず添えています ── 速報は
-        止まっていても同じ顔をしているので(共有が切れた・そのラインが
-        今日は動いていない)、数字だけでは今のものか分かりません。
-        <b id="flash-stale">90</b> 分より古いものには印を付けます。</p>
-    </section>
-
     <section class="card">
       <div class="card-head">
         <h2>読むところ</h2>
@@ -310,6 +291,45 @@
       </div>
       <div class="gtiles" id="plate-tiles"></div>
     </section>
+  </div>
+
+  <!-- 速報タブ ---------------------------------------------------- -->
+  <div class="panel" id="panel-flash" role="tabpanel" hidden>
+
+    <section class="card" id="flash-card">
+      <div class="card-head">
+        <h2>速報</h2>
+        <p>日報管理ツールが<b>直を保存するたび</b>に書いている
+           「いまの枚数」を、そのまま出します
+           (<code>&lt;ライン速報の置き場所&gt;\&lt;ライン&gt;.json</code>)。
+           <b>読むだけ</b>で、書くのは向こうです ── 集計CSVは直が
+           終わってから出るので、<b>途中の様子はここでしか分かりません</b>。</p>
+      </div>
+
+      <div class="row">
+        <button class="primary" id="flash-full">全画面で見る</button>
+        <span class="hint">事務所のモニターに出すとき用です
+          (<b>Esc</b> で戻ります)。全画面のあいだは札が大きくなります。</span>
+      </div>
+
+      <div class="notice warn" id="flash-problem" hidden></div>
+      <div class="flash-screen" id="flash-screen">
+        <div class="flash-screen__head">
+          <b>ライン速報</b>
+          <span id="flash-clock"></span>
+          <button id="flash-exit" class="ghost">戻る</button>
+        </div>
+        <div class="flash-lines" id="flash-lines"></div>
+      </div>
+      <p class="hint">読んだところ: <span id="flash-dir"></span>　
+        <span id="flash-at"></span>
+        <button id="flash-reload" class="ghost">いま読み直す</button></p>
+      <p class="hint"><b>何分前の数字か</b>を必ず添えています ── 速報は
+        止まっていても同じ顔をしているので(共有が切れた・そのラインが
+        今日は動いていない)、数字だけでは今のものか分かりません。
+        <b id="flash-stale">90</b> 分より古いものには印を付けます。</p>
+    </section>
+
   </div>
 
   <!-- 設定タブ ---------------------------------------------------- -->

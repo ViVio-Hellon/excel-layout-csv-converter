@@ -105,6 +105,7 @@ select, input[type=date] {
  * **走っている間はどのタブでも出します**(`body.busy`)── 変換を始めて
  * から設定タブへ移っても、進み具合が見えなくなると不安になります */
 body[data-tab="plate"] #running-area,
+body[data-tab="flash"] #running-area,
 body[data-tab="settings"] #running-area { display: none; }
 body.busy #running-area { display: block; }
 

@@ -89,13 +89,15 @@ class AxisTests(unittest.TestCase):
 
 
 class TabTests(unittest.TestCase):
-    def test_タブは4つで設定もその1つ(self) -> None:
+    def test_タブは5つで設定もその1つ(self) -> None:
         tabs = re.findall(r'data-tab="([a-z]+)"', HTML)
-        self.assertEqual(tabs, ["convert", "tally", "plate", "settings"])
+        self.assertEqual(tabs,
+                         ["convert", "tally", "plate", "flash", "settings"])
         for name in tabs:
             self.assertIn(f'id="panel-{name}"', HTML)
         names = (JS_DIR / "tabs.js").read_text(encoding="utf-8")
-        self.assertIn('["convert", "tally", "plate", "settings"]', names)
+        self.assertIn('["convert", "tally", "plate", "flash", "settings"]',
+                      names)
 
     def test_はじめに出るタブは板集計(self) -> None:
         """いちばんよく開くものを最初に出します(2度目からは前のタブ)。"""
@@ -121,6 +123,7 @@ class TabTests(unittest.TestCase):
         css = (ROOT / "app" / "static" / "css" / "layout.css").read_text(
             encoding="utf-8")
         self.assertIn('body[data-tab="plate"] #running-area', css)
+        self.assertIn('body[data-tab="flash"] #running-area', css)
         self.assertIn("body.busy #running-area { display: block; }", css)
         self.assertIn('id="running-area"', HTML)
 
@@ -185,18 +188,30 @@ class FlashTests(unittest.TestCase):
 
     def test_出し場所と操作がある(self) -> None:
         for name in ("flash-card", "flash-lines", "flash-problem",
-                     "flash-dir", "flash-at", "flash-reload", "flash-stale"):
+                     "flash-dir", "flash-at", "flash-reload", "flash-stale",
+                     "flash-screen", "flash-full", "flash-clock"):
             self.assertIn(f'id="{name}"', HTML, name)
-        # **板集計タブの中**、しかも「読むところ」より前(頭に出します)
-        at_panel = HTML.index('id="panel-plate"')
-        at_flash = HTML.index('id="flash-card"')
-        at_read = HTML.index("読むところ")
-        self.assertLess(at_panel, at_flash)
-        self.assertLess(at_flash, at_read)
+        # **専用タブの中**(板集計の中ではありません)
+        at_flash_panel = HTML.index('id="panel-flash"')
+        at_card = HTML.index('id="flash-card"')
+        at_settings = HTML.index('id="panel-settings"')
+        self.assertLess(at_flash_panel, at_card)
+        self.assertLess(at_card, at_settings)
+
+    def test_全画面で見られる(self) -> None:
+        """事務所のモニターに出すため ── 器だけを全画面にします。"""
+        js = (JS_DIR / "views" / "flash.js").read_text(encoding="utf-8")
+        self.assertIn("requestFullscreen", js)
+        self.assertIn("exitFullscreen", js)
+        css = (ROOT / "app" / "static" / "css" / "components.css").read_text(
+            encoding="utf-8")
+        self.assertIn("#flash-screen:fullscreen", css)
+        # 離れて読めるように、全画面では札が大きくなります
+        self.assertIn("#flash-screen:fullscreen .flash__total", css)
 
     def test_見ているあいだだけ読み直す(self) -> None:
         js = (JS_DIR / "views" / "flash.js").read_text(encoding="utf-8")
-        self.assertIn('event.detail === "plate"', js)
+        self.assertIn('event.detail === "flash"', js)
         self.assertIn("document.hidden", js)
         self.assertIn("clearInterval", js)
         # **何分前か**を必ず出します(止まった数字を今の数字と読み違えない)

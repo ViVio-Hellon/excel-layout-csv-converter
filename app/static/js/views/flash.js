@@ -1,5 +1,5 @@
 /*
-  views/flash.js — ライン速報(板集計タブの頭)
+  views/flash.js — ライン速報(専用タブ・全画面で見られます)
 
   日報管理ツールが**直を保存するたび**に書いている `<ライン>.json` を
   読んで、ラインごとに並べます。**読むだけ**で、書くのは向こうです。
@@ -11,9 +11,15 @@
   添え、古いものには印を付けます(古さの境はサーバが決めます)。
 
   【勝手に読み続けません】
-  板集計タブを**見ているあいだだけ**何秒かおきに読み直します。ほかの
+  速報タブを**見ているあいだだけ**何秒かおきに読み直します。ほかの
   タブにいるとき・窓を離れているときは止めます ── 共有を無駄に叩かない
   ためと、ログが流れないためです。
+
+  【全画面】
+  事務所のモニターに出すためのものです。器(`#flash-screen`)だけを
+  全画面にし、**札を大きくします**(大きさは `components.css` が
+  `:fullscreen` で決めます)。全画面のあいだは**時計も出します** ──
+  離れて見ているときに、画面が生きているかどうかが分かるように。
 */
 import { api } from "../api.js";
 
@@ -100,11 +106,51 @@ function paint(data) {
   $("flash-dir").textContent = data.dir || "(未設定)";
   if (data.stale_minutes) { $("flash-stale").textContent = data.stale_minutes; }
   (data.lines || []).forEach((one) => host.append(card(one)));
+  tick();
   const at = new Date();
   $("flash-at").textContent = (data.lines || []).length
     ? `読み直し: ${String(at.getHours()).padStart(2, "0")}:`
       + `${String(at.getMinutes()).padStart(2, "0")}`
     : "";
+}
+
+/** 全画面のあいだの時計(**画面が生きていることが離れても分かる**)。 */
+function tick() {
+  const box = $("flash-clock");
+  if (!box) { return; }
+  const now = new Date();
+  box.textContent = full()
+    ? `${String(now.getHours()).padStart(2, "0")}:`
+      + `${String(now.getMinutes()).padStart(2, "0")}`
+    : "";
+}
+
+function full() {
+  return document.fullscreenElement === $("flash-screen")
+    || document.body.classList.contains("flash-big");
+}
+
+/** 大きく出す・戻す。
+ *
+ * まず本物の全画面(Fullscreen API)にします。**断られた窓では窓いっぱい**
+ * に広げます ── デスクトップ版の窓(WebView)が全画面を許さないことが
+ * あるので、そこで「押しても何も起きない」にしないためです。
+ * どちらでも**器の中の「戻る」で戻れます**(全画面は Esc でも)。
+ */
+function toggleFull() {
+  const box = $("flash-screen");
+  if (document.fullscreenElement === box) { document.exitFullscreen(); return; }
+  if (document.body.classList.contains("flash-big")) { return big(false); }
+  if (!box.requestFullscreen) { return big(true); }
+  box.requestFullscreen().then(() => { tick(); load(); })
+     .catch(() => big(true));
+}
+
+/** 窓いっぱい(全画面が使えない窓の逃げ道)。 */
+function big(on) {
+  document.body.classList.toggle("flash-big", on);
+  tick();
+  if (on) { load(); }
 }
 
 export function load() {
@@ -128,8 +174,21 @@ function follow(on) {
 
 export function wire() {
   $("flash-reload").addEventListener("click", () => load());
+  $("flash-full").addEventListener("click", toggleFull);
+  $("flash-exit").addEventListener("click", toggleFull);
+  // 窓いっぱいのときも Esc で戻れるように(全画面は窓が面倒を見ます)
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && document.body.classList.contains("flash-big")) {
+      big(false);
+    }
+  });
+  document.addEventListener("fullscreenchange", () => {
+    document.body.classList.toggle("flash-full", full());
+    tick();
+  });
+  setInterval(tick, 10000);
   window.addEventListener("xlcsv:tab", (event) => {
-    follow(event.detail === "plate");
+    follow(event.detail === "flash");
   });
   // 窓へ戻ってきたら、待たずに1回読みます(古い数字を見せ続けない)
   document.addEventListener("visibilitychange", () => {
