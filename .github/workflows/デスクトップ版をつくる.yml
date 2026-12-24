@@ -12,7 +12,9 @@
 # 終わったら、その実行の画面の下の Artifacts から
 # **ExcelCsvConverter-windows-<版>** を取ります ── exe だけでなく
 # **配るフォルダまるごと**(画面・変換・設定・写しの日報管理ツール)が
-# 入っています。新しい exe だけを古いフォルダへ入れると、窓は新しいのに
+# 入っています。ZIP を展開すると
+# **ExcelCsvConverter-windows-<版>\ というフォルダが1つ**出るので、
+# そのフォルダごと置いて使ってください。新しい exe だけを古いフォルダへ入れると、窓は新しいのに
 # 中身が古いままになります(画面には古い版が出ます)。
 #
 # Python は**同梱しません**(端末の Python を使います)。ここで作るのは
@@ -72,10 +74,20 @@ jobs:
       # 版の帯に出るのは config/app.json の版です。新しい exe だけを古い
       # フォルダへ入れると、窓は新しいのに中身は古いまま ── 画面には古い
       # 版が出ます(実際にそうなりました)。だから一式で出します。
+      # **ZIP を開いたらフォルダが1つ出る形**にします。
+      #
+      # GitHub が作る ZIP の中身は、`path` に渡したフォルダ**から見た道**
+      # です。配るフォルダそのものを渡していたので、その階層が落ちて、
+      # 展開するとファイルがばらばらに散っていました(散りました)。
+      # 渡すのは**その親**(`dist`)にして、配るフォルダは中に置きます。
+      #
+      # フォルダの名前に版を入れてあるので、**版ごとに別のフォルダ**に
+      # なります ── 同じ名前のフォルダへ重ねて展開して入れ子になる
+      # (…\main\main\)ことも起きません。
       - name: 配るものを1つのフォルダにまとめる
         shell: pwsh
         run: |
-          $dist = "dist/ExcelCsvConverter"
+          $dist = "dist/ExcelCsvConverter-windows-$env:VERSION"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item src-tauri/target/release/ExcelCsvConverter.exe $dist
           foreach ($name in @("app", "converter", "config", "vendor", "docs")) {
@@ -91,14 +103,35 @@ jobs:
           # 配った先に要らないもの(作業中の写し)は入れません
           Get-ChildItem $dist -Recurse -Directory -Filter "__pycache__" |
             Remove-Item -Recurse -Force
+          # 展開した人への案内(フォルダの隣に置きます)
+          $note = @(
+            "このZIPを展開すると、フォルダが1つ出ます。",
+            "",
+            "  ExcelCsvConverter-windows-$env:VERSION",
+            "",
+            "その「フォルダごと」、置きたいところ(デスクトップなど)へ移して",
+            "使ってください。中の ExcelCsvConverter.exe が起動用です。",
+            "",
+            "・exe だけを古いフォルダへ入れないでください。画面と変換は",
+            "  Python 側(app, converter, config)にあるので、窓だけ新しく",
+            "  なり、中身は古いままになります(画面の帯が「中身が古いまま",
+            "  です」と言います)。",
+            "・フォルダ名に版が入っているので、前の版とは別のフォルダに",
+            "  なります。入れ替えではなく「新しいフォルダを使う」のが",
+            "  いちばん確実です。設定はこの端末に残っているので、入れ直して",
+            "  も打ち直しは要りません。"
+          )
+          Set-Content -Path "dist/このZIPについて.txt" -Value $note -Encoding UTF8
           "中身: " + ((Get-ChildItem $dist | Measure-Object).Count) + " 個" |
             Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
 
+      # `path` に**親(dist)**を渡すのが要点です(配るフォルダそのものを
+      # 渡すと、その階層が落ちて展開したときにばらばらになります)
       - name: 配るもの(フォルダまるごと)
         uses: actions/upload-artifact@v4
         with:
           name: ExcelCsvConverter-windows-${{ env.VERSION }}
-          path: dist/ExcelCsvConverter
+          path: dist
           if-no-files-found: error
 
       # exe だけ要るとき(中身を入れ替えずに窓だけ差し替える場合)。
