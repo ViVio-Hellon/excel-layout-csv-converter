@@ -11,7 +11,12 @@
 
 use std::path::{Path, PathBuf};
 
+use std::collections::BTreeMap;
+
 use jiff::civil::Date;
+
+/// CSVの1行(見出し → 値)
+pub type Row = BTreeMap<String, String>;
 
 /// ラインフォルダの下の種類(日報管理ツールの `KIND_AGGREGATE` と同じ字)
 pub const KIND_AGGREGATE: &str = "集計";
@@ -85,7 +90,7 @@ impl LineFound {
 }
 
 /// `2026.11` のような月フォルダか。そうなら `(年, 月)`
-fn month_of(name: &str) -> Option<(i16, i8)> {
+pub fn month_of(name: &str) -> Option<(i16, i8)> {
     let (year, month) = name.split_once('.')?;
     if year.len() != 4 || month.len() != 2 {
         return None;
@@ -97,7 +102,7 @@ fn month_of(name: &str) -> Option<(i16, i8)> {
 }
 
 /// `17` / `7` のような日フォルダか
-fn day_of(name: &str) -> Option<i8> {
+pub fn day_of(name: &str) -> Option<i8> {
     if name.is_empty() || name.len() > 2 || !name.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -221,6 +226,88 @@ pub fn span(found: &[LineFound]) -> (String, String) {
         }
     }
     (date_text(start), date_text(end))
+}
+
+/// CSVの数の欄を数にする。**空欄と読めない字は 0** にします。
+///
+/// グラフと合計のためのものです ── 1つ読めない欄があるだけでその日が
+/// 消えるより、0 として足すほうが見える形になります。
+pub fn number(text: &str) -> f64 {
+    let trimmed = text.trim().replace(',', "");
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    trimmed.parse().unwrap_or(0.0)
+}
+
+/// 日フォルダの中から、頭の字で1本選ぶ。
+///
+/// 同じ日に2本あることはありませんが、**名前順でいちばん後ろ**を取ります
+/// ── 書き直したものが残っていたら新しいほうです。
+pub fn find_csv(folder: &Path, prefix: &str) -> Option<PathBuf> {
+    let found = std::fs::read_dir(folder).ok()?;
+    let mut files: Vec<PathBuf> = found
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().starts_with(prefix))
+                    .unwrap_or(false)
+                && path
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_lowercase() == "csv")
+                    .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    files.pop()
+}
+
+/// 1本読む。`(行, 見出し, うまくいかなかった理由)`。
+///
+/// **BOM付きUTF-8で書かれています**(Excelでそのまま開けるように)。
+/// 文字が壊れている1字でCSV全体を落とさないよう、読めない字は置き換えます
+/// ── 数字と日付が読めれば集計はできます。
+pub fn read_csv(path: &Path) -> (Vec<Row>, Vec<String>, String) {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(reason) if reason.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new(), "ありません".into())
+        }
+        Err(reason) => return (Vec::new(), Vec::new(), format!("読めません({reason})")),
+    };
+    let text = String::from_utf8_lossy(&raw);
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_reader(text.as_bytes());
+    let header: Vec<String> = match reader.headers() {
+        Ok(found) => found
+            .iter()
+            .map(str::to_string)
+            .filter(|name| !name.is_empty())
+            .collect(),
+        Err(reason) => return (Vec::new(), Vec::new(), format!("読めません({reason})")),
+    };
+    // 見出しの並び(空欄も数に入れます ── 値と位置を合わせるため)
+    let names: Vec<String> = reader
+        .headers()
+        .map(|found| found.iter().map(str::to_string).collect())
+        .unwrap_or_default();
+    let mut rows = Vec::new();
+    for record in reader.records().flatten() {
+        let mut row = Row::new();
+        for (at, name) in names.iter().enumerate() {
+            if name.is_empty() {
+                continue;
+            }
+            row.insert(name.clone(), record.get(at).unwrap_or("").to_string());
+        }
+        rows.push(row);
+    }
+    (rows, header, String::new())
 }
 
 #[cfg(test)]

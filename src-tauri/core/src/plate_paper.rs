@@ -134,6 +134,359 @@ pub fn open(path: &Path) -> Result<(), String> {
     }
 }
 
+/// 紙の頭の「作業者名」。集計明細CSVの「作業者」に当たります
+pub const HEAD_WORKER: &str = "作業者名";
+
+/// 集計から除くページに付く印(向こうの `AUTO_STAMP`)
+pub const AUTO_STAMP: &str = "自動";
+
+/// 1回に開く紙の上限。**開く前に絞っている**ので、ふつうはここまで行きません
+pub const MAX_FILES: usize = 2000;
+
+/// 紙1枚ぶん(1ページ)
+#[derive(Debug, Default, Clone)]
+pub struct Sheet {
+    pub date: String,
+    pub line: String,
+    pub shift: String,
+    pub page: String,
+    pub worker: String,
+    pub stamp: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<crate::plate_source::Row>,
+}
+
+impl Sheet {
+    /// 集計から除かれたページか(紙の「自動」の印で見ます)
+    pub fn excluded(&self) -> bool {
+        self.stamp.contains(AUTO_STAMP)
+    }
+}
+
+#[derive(Default)]
+struct Reader {
+    sheets: Vec<Sheet>,
+    sheet: Option<Sheet>,
+    where_: &'static str,
+    text: String,
+    head_line: usize,
+    span: (usize, usize),
+    top: Vec<(String, usize, usize)>,
+    bottom: Vec<String>,
+    head_rows: Vec<Vec<String>>,
+    row: Vec<String>,
+    table_done: bool,
+}
+
+fn has_class(attrs: &[(String, String)], want: &str) -> bool {
+    attrs
+        .iter()
+        .find(|(name, _)| name == "class")
+        .map(|(_, value)| value.split_whitespace().any(|one| one == want))
+        .unwrap_or(false)
+}
+
+fn count_of(attrs: &[(String, String)], name: &str) -> usize {
+    attrs
+        .iter()
+        .find(|(key, _)| key == name)
+        .and_then(|(_, value)| value.trim().parse().ok())
+        .unwrap_or(1)
+}
+
+impl Reader {
+    /// 上段と下段をつないだ、**集計明細CSVと同じ見出し**。
+    ///
+    /// 上段で `rowspan=2` の欄は単独(`ロット№`)。`colspan=n` の欄は下段から
+    /// n 個を取って `梱包作業時間 開始 時` のようにつなぎます。**先頭の「行」は
+    /// 落とします**(表の1列目で、欄ではありません)。
+    ///
+    /// 見分けるのは **`rowspan`** です ── まとめの欄は1つしかぶら下がって
+    /// いなくても `colspan="1"` で出るので、colspan で見分けると下段と
+    /// 1つずつずれます(ずれました)。
+    fn labels(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut at = 0;
+        for (text, colspan, rowspan) in &self.top {
+            if *rowspan >= 2 {
+                out.push(text.clone());
+                continue;
+            }
+            for _ in 0..*colspan {
+                if at < self.bottom.len() {
+                    out.push(format!("{text} {}", self.bottom[at]).trim().to_string());
+                } else {
+                    out.push(text.clone());
+                }
+                at += 1;
+            }
+        }
+        if out.first().map(|one| one == "行").unwrap_or(false) {
+            out.remove(0);
+        }
+        out
+    }
+
+    /// 表の1行。**先頭は行番号**で、そのあとが見出しと同じ並びです。
+    fn add_row(&mut self, cells: &[String]) {
+        let Some(sheet) = self.sheet.as_mut() else {
+            return;
+        };
+        if cells.is_empty() {
+            return;
+        }
+        if !cells[1..].iter().any(|cell| !cell.is_empty()) {
+            return; // 打っていない行(紙の空欄)
+        }
+        let mut row = crate::plate_source::Row::new();
+        row.insert("行".into(), cells[0].clone());
+        for (name, value) in sheet.columns.iter().zip(cells[1..].iter()) {
+            if !name.is_empty() && name != "行" {
+                row.insert(name.clone(), value.clone());
+            }
+        }
+        sheet.rows.push(row);
+    }
+}
+
+/// 紙のHTMLを読む(1つの窓に何ページ入っていても拾います)。
+pub fn parse(text: &str) -> Vec<Sheet> {
+    let mut it = Reader {
+        span: (1, 1),
+        ..Reader::default()
+    };
+    for event in crate::html::scan(text) {
+        match event {
+            crate::html::Event::Text(found) => it.text.push_str(&found),
+            crate::html::Event::Start { name, attrs } => match name.as_str() {
+                "section" if has_class(&attrs, "sheet") => {
+                    it.sheet = Some(Sheet::default());
+                    it.where_ = "";
+                    it.table_done = false;
+                    it.top.clear();
+                    it.bottom.clear();
+                    it.head_rows.clear();
+                }
+                "table" if has_class(&attrs, "head__keys") => it.where_ = "head",
+                "div" if has_class(&attrs, "backfill-stamp") => {
+                    it.where_ = "stamp";
+                    it.text.clear();
+                }
+                "thead" if !it.table_done => {
+                    it.where_ = "thead";
+                    it.head_line = 0;
+                }
+                "tbody" if !it.table_done => it.where_ = "tbody",
+                "tr" => it.row.clear(),
+                "td" | "th" => {
+                    it.text.clear();
+                    it.span = (count_of(&attrs, "colspan"), count_of(&attrs, "rowspan"));
+                }
+                _ => {}
+            },
+            crate::html::Event::End { name } => {
+                let text = it.text.trim().to_string();
+                match name.as_str() {
+                    "td" | "th" => {
+                        match it.where_ {
+                            "thead" => {
+                                if it.head_line == 0 {
+                                    it.top.push((text, it.span.0, it.span.1));
+                                } else {
+                                    it.bottom.push(text);
+                                }
+                            }
+                            "head" | "tbody" => it.row.push(text),
+                            _ => {}
+                        }
+                        it.text.clear();
+                    }
+                    "tr" => {
+                        match it.where_ {
+                            "head" => {
+                                let row = std::mem::take(&mut it.row);
+                                it.head_rows.push(row);
+                            }
+                            "tbody" => {
+                                let row = std::mem::take(&mut it.row);
+                                it.add_row(&row);
+                            }
+                            "thead" => it.head_line += 1,
+                            _ => {}
+                        }
+                        it.row.clear();
+                    }
+                    "div" if it.where_ == "stamp" => {
+                        if let Some(sheet) = it.sheet.as_mut() {
+                            sheet.stamp = text;
+                        }
+                        it.where_ = "";
+                        it.text.clear();
+                    }
+                    "table" if it.where_ == "head" => it.where_ = "",
+                    "thead" => {
+                        it.where_ = "";
+                        let labels = it.labels();
+                        if let Some(sheet) = it.sheet.as_mut() {
+                            sheet.columns = labels;
+                        }
+                    }
+                    "tbody" if it.where_ == "tbody" => {
+                        // **読むのは明細の表だけ**です。紙にはこのあと合計と
+                        // その直の集計が続きますが、ロットの行はここにしかありません
+                        it.table_done = true;
+                        it.where_ = "";
+                    }
+                    "section" if it.sheet.is_some() => {
+                        let worker = it
+                            .head_rows
+                            .iter()
+                            .find(|row| row.len() >= 2 && row[0] == HEAD_WORKER)
+                            .map(|row| row[1].clone());
+                        let mut sheet = it.sheet.take().expect("紙があります");
+                        if let Some(worker) = worker {
+                            sheet.worker = worker;
+                        }
+                        it.sheets.push(sheet);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    it.sheets
+}
+
+/// 紙を1枚読む。読めなければ `None`(**探すのは止めません**)。
+pub fn read(path: &Path) -> Option<Sheet> {
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(reason) => {
+            crate::log::warn(format!(
+                "紙を読めませんでした: {} ({reason})",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    let mut sheets = parse(&String::from_utf8_lossy(&raw));
+    if sheets.is_empty() {
+        return None;
+    }
+    let mut sheet = sheets.remove(0);
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    if let Some((_, line, shift, page)) = split_name(&name) {
+        // **ファイル名を信じます**(紙の頭は「2026年11月17日1直」と
+        // つながっていて切り出しにくい)。日付はフォルダから入れ直します
+        sheet.line = line.to_string();
+        sheet.shift = shift.to_string();
+        sheet.page = page.to_string();
+    }
+    Some(sheet)
+}
+
+/// 期間の紙を並べる。`(日付, ライン, 直, ページ, 道)`。
+///
+/// **開かずに**ファイル名だけで絞れるので、集計明細にあるページは読まずに
+/// 済みます。
+pub fn pages(
+    base: &Path,
+    line: &str,
+    start: Date,
+    end: Date,
+) -> Vec<(String, String, String, String, PathBuf)> {
+    let root = base.join(line).join(KIND_PRINT);
+    let mut out = Vec::new();
+    if !root.is_dir() {
+        return out;
+    }
+    let mut months: Vec<PathBuf> = match std::fs::read_dir(&root) {
+        Ok(found) => found
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect(),
+        Err(_) => return out,
+    };
+    months.sort();
+    for month in months {
+        let name = month
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let Some((year, mon)) = crate::plate_source::month_of(&name) else {
+            continue;
+        };
+        let mut days: Vec<PathBuf> = match std::fs::read_dir(&month) {
+            Ok(found) => found
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| path.is_dir())
+                .collect(),
+            Err(_) => continue,
+        };
+        days.sort();
+        for folder in days {
+            let text = folder
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            let Some(number) = crate::plate_source::day_of(&text) else {
+                continue;
+            };
+            let Ok(day) = Date::new(year, mon, number) else {
+                continue;
+            };
+            if day < start || day > end {
+                continue;
+            }
+            let Ok(found) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            let mut files: Vec<PathBuf> = found
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().starts_with("印刷_"))
+                            .unwrap_or(false)
+                        && path
+                            .extension()
+                            .map(|e| e.to_string_lossy().to_lowercase() == "html")
+                            .unwrap_or(false)
+                })
+                .collect();
+            files.sort();
+            for path in files {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let Some((_, line_name, shift, page)) = split_name(&name) else {
+                    continue;
+                };
+                out.push((
+                    crate::plate_source::date_text(day),
+                    line_name.to_string(),
+                    shift.to_string(),
+                    page.to_string(),
+                    path.clone(),
+                ));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

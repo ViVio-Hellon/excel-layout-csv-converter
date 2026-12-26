@@ -16,7 +16,9 @@ use axum::Router;
 use tower::ServiceExt;
 
 use crate::bridge::{self, Bridge, Phase};
-use crate::{assets, flash, pages, place, plate_paper, plate_source, report_db, settings};
+use crate::{
+    assets, flash, pages, place, plate_lot, plate_paper, plate_source, report_db, settings,
+};
 
 /// 画面(`/`)を待つ上限。これを過ぎたら「起動しています」を出して、
 /// 画面側に読み直してもらいます
@@ -39,6 +41,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/flash", get(flash_route))
         .route("/api/plate", get(plate_route))
         .route("/api/plate/paper", post(plate_paper_route))
+        .route("/api/plate/lots", post(lots_route))
+        .route("/api/plate/lots/export", post(lots_export_route))
         .fallback(proxy)
         .with_state(shared)
 }
@@ -240,6 +244,188 @@ async fn plate_route(State(shared): State<Shared>, request: Request) -> Response
     }))
 }
 
+/// 探す指定。ラインは**「全ライン」(`*`)も受けます** ── 期間とロット№だけ
+/// 分かっていて、どのラインか覚えていないことのほうが多いからです。
+struct LotAsk {
+    base: PathBuf,
+    lines: Vec<String>,
+    start: jiff::civil::Date,
+    end: jiff::civil::Date,
+    lot: String,
+    shared: Option<PathBuf>,
+}
+
+fn lot_ask(root: &Path, asked: &serde_json::Value) -> Result<LotAsk, Box<Response>> {
+    let base = plate_base(root)
+        .map_err(|problem| Box::new(refuse(400, "板データを読めません", &problem)))?;
+    let text_of = |key: &str| asked[key].as_str().unwrap_or("").trim().to_string();
+
+    let line = {
+        let found = text_of("line");
+        if found.is_empty() {
+            "*".to_string()
+        } else {
+            found
+        }
+    };
+    let mut chosen = Vec::new();
+    if line != "*" {
+        let real = plate_source::lines(&base);
+        if !real.iter().any(|one| one.has_aggregate && one.name == line) {
+            return Err(Box::new(refuse(
+                400,
+                "そのラインはありません",
+                &format!("{line} ── 一覧から選び直してください"),
+            )));
+        }
+        chosen.push(line);
+    }
+    let Some(start) = plate_source::parse_date(&text_of("start")) else {
+        return Err(Box::new(refuse(
+            400,
+            "開始日が読めません",
+            "日付は 2026-11-01 のように指定してください",
+        )));
+    };
+    let Some(end) = plate_source::parse_date(&text_of("end")) else {
+        return Err(Box::new(refuse(
+            400,
+            "終了日が読めません",
+            "日付は 2026-11-30 のように指定してください",
+        )));
+    };
+    // 共有の日報データ。**読めるかどうかはここで決めません**(理由は探す側が出します)
+    let found = settings::load(root);
+    let shared = match found.get("report_db") {
+        "" => None,
+        text => settings::resolve(root, text).ok(),
+    };
+    Ok(LotAsk {
+        base,
+        lines: chosen,
+        start,
+        end,
+        lot: text_of("lot"),
+        shared,
+    })
+}
+
+async fn asked_of(request: Request) -> Result<serde_json::Value, Box<Response>> {
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .map_err(|_| Box::new(refuse(413, "大きすぎます", bridge::TOO_LARGE_MESSAGE)))?;
+    Ok(serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
+}
+
+fn lot_search(ask: &LotAsk) -> Result<plate_lot::Outcome, Box<Response>> {
+    plate_lot::search(
+        &ask.base,
+        &ask.lines,
+        ask.start,
+        ask.end,
+        &ask.lot,
+        ask.shared.as_deref(),
+    )
+    .map_err(|bad| Box::new(refuse(400, &bad.message, "")))
+}
+
+/// `/api/plate/lots` ── 期間とロット№で探す(**読むだけ**。何も書きません)
+async fn lots_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(problem) = not_ready(&shared, false) {
+        return problem;
+    }
+    if let Some(refusal) = pass_gate(&shared, &request) {
+        return refusal;
+    }
+    let asked = match asked_of(request).await {
+        Ok(asked) => asked,
+        Err(refusal) => return *refusal,
+    };
+    let ask = match lot_ask(&shared.root, &asked) {
+        Ok(ask) => ask,
+        Err(refusal) => return *refusal,
+    };
+    match lot_search(&ask) {
+        Ok(found) => {
+            let mut out = found.as_json();
+            out["ok"] = serde_json::Value::Bool(true);
+            json(out)
+        }
+        Err(refusal) => *refusal,
+    }
+}
+
+/// `/api/plate/lots/export` ── 当たった行を**出力先フォルダへ** CSV で書く
+async fn lots_export_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(problem) = not_ready(&shared, false) {
+        return problem;
+    }
+    if let Some(refusal) = pass_gate(&shared, &request) {
+        return refusal;
+    }
+    let asked = match asked_of(request).await {
+        Ok(asked) => asked,
+        Err(refusal) => return *refusal,
+    };
+    let ask = match lot_ask(&shared.root, &asked) {
+        Ok(ask) => ask,
+        Err(refusal) => return *refusal,
+    };
+    // 出力先(**無ければ作ります**)
+    let found = settings::load(&shared.root);
+    let out_dir = match found.get("output_dir") {
+        "" => {
+            return refuse(
+                400,
+                "出力先が決まっていません",
+                "出力先フォルダが未設定です(設定部で指定してください)",
+            )
+        }
+        text => match settings::resolve(&shared.root, text) {
+            Ok(path) => path,
+            Err(_) => {
+                return refuse(
+                    400,
+                    "出力先が決まっていません",
+                    "出力先フォルダの書き方が読めません",
+                )
+            }
+        },
+    };
+    let result = match lot_search(&ask) {
+        Ok(found) => found,
+        Err(refusal) => return *refusal,
+    };
+    let mut out = result.as_json();
+    if result.rows.is_empty() {
+        out["ok"] = serde_json::Value::Bool(false);
+        out["message"] = "当たった行がないので書きませんでした".into();
+        return json(out);
+    }
+    match plate_lot::write_csv(&result, &out_dir, ask.start, ask.end) {
+        Ok((path, rows)) => {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            out["ok"] = serde_json::Value::Bool(true);
+            out["written"] = serde_json::json!({
+                "path": path.display().to_string(),
+                "name": name,
+                "rows": rows,
+                "total": result.total,
+            });
+            out["message"] = format!("{name} を書きました({rows} 行)").into();
+            json(out)
+        }
+        Err(reason) => {
+            crate::log::warn(format!("ロット検索のCSVを書けませんでした: {reason}"));
+            refuse(500, "書けませんでした", &reason.to_string())
+        }
+    }
+}
+
 /// `/api/plate/paper` ── 「日報を見る」。その行のあるページの紙を別の窓で開く
 ///
 /// **ダウンロードはしません**(この端末の既定のブラウザに開かせます)。
@@ -256,11 +442,10 @@ async fn plate_paper_route(State(shared): State<Shared>, request: Request) -> Re
         Ok(base) => base,
         Err(problem) => return refuse(400, "板データを読めません", &problem),
     };
-    let body = match to_bytes(request.into_body(), bridge::MAX_BODY).await {
-        Ok(bytes) => bytes,
-        Err(_) => return refuse(413, "大きすぎます", bridge::TOO_LARGE_MESSAGE),
+    let asked = match asked_of(request).await {
+        Ok(asked) => asked,
+        Err(refusal) => return *refusal,
     };
-    let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     let text_of = |key: &str| asked[key].as_str().unwrap_or("").trim().to_string();
 
     let line = text_of("line");

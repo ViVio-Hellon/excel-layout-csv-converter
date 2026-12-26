@@ -224,6 +224,319 @@ pub fn state(path: &Path, seconds: f64) -> Readout {
     out
 }
 
+/// 持ってくる当たりの行の上限。**画面の上限の10倍**
+pub const CAP: usize = 2000;
+
+/// 読むのに待つ秒数(開くのも問い合わせも、まとめてこの中で)
+pub const SECONDS: f64 = 8.0;
+
+/// ページの列。VBA が作った表は `頁`、途中の版のものは `ページ`
+pub const PAGE_NAMES: [&str; 2] = ["頁", "ページ"];
+
+/// 見出しの列(共有の名前 → 集計明細CSVの見出し)
+pub const HEADER_MAP: [(&str, &str); 3] = [
+    ("担当者", "作業者"),
+    ("昼勤", "昼稼働"),
+    ("理由", "作業コメント"),
+];
+
+/// 明細の列(共有の名前 → 集計明細CSVの見出し)。**CSVと同じ字にそろえます**
+pub const DETAIL_MAP: [(&str, &str); 30] = [
+    ("LOT", "ロット№"),
+    ("ZAI", "材・調質"),
+    ("SIZ", "製品寸法 厚×幅×丈"),
+    ("KEN", "検入枚数"),
+    ("KZ", "梱包作業時間 開始 時"),
+    ("KH", "梱包作業時間 開始 分"),
+    ("SZ", "梱包作業時間 終了 時"),
+    ("SH", "梱包作業時間 終了 分"),
+    ("HIT", "作業人数"),
+    ("AI", "合紙"),
+    ("MAI", "梱包数量 個装単位 枚数"),
+    ("TUT", "梱包数量 梱包単位 包数"),
+    ("VC", "ＶＣ種別 両面・片面"),
+    ("ET", "etc 反転・EX etc"),
+    ("S", "作業停止① 記号"),
+    ("TH", "作業停止① 時間(分)"),
+    ("SS", "作業停止② 記号"),
+    ("THS", "作業停止② 時間(分)"),
+    ("STH", "作業停止③ 記号"),
+    ("THT", "作業停止③ 時間(分)"),
+    ("CON", "実績合計 枚数"),
+    ("WEI", "実績合計 重量"),
+    ("TIM", "作業時間(分)"),
+    ("UNI", "単重"),
+    ("Others1", "用途コード"),
+    ("Others2", "用途名"),
+    ("Others3", "納入先"),
+    ("Others4", "包装仕様書No"),
+    ("Others5", "コイル縦割"),
+    ("Others6", "コイル横縦割"),
+];
+
+/// `2026年11月17日` / `2026-11-17` のどちらも読みます。
+pub fn parse_report_date(text: &str) -> Option<jiff::civil::Date> {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.split('日').next() {
+        if trimmed.contains('年') && trimmed.contains('月') {
+            let parts: Vec<&str> = rest.split(['年', '月']).collect();
+            if parts.len() == 3 {
+                let year = parts[0].parse().ok()?;
+                let month = parts[1].parse().ok()?;
+                let day = parts[2].parse().ok()?;
+                return jiff::civil::Date::new(year, month, day).ok();
+            }
+        }
+    }
+    crate::plate_source::parse_date(trimmed)
+}
+
+/// 共有の値を字に。**`1.0` は `1`** にします(VBAの整数が REAL で入ります)。
+pub fn as_text(value: &rusqlite::types::Value) -> String {
+    use rusqlite::types::Value;
+    match value {
+        Value::Null => String::new(),
+        Value::Integer(n) => n.to_string(),
+        Value::Real(f) if *f == f.trunc() && f.is_finite() => format!("{}", *f as i64),
+        Value::Real(f) => f.to_string(),
+        Value::Text(text) => text.trim().to_string(),
+        Value::Blob(bytes) => String::from_utf8_lossy(bytes).trim().to_string(),
+    }
+}
+
+fn quote(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// その行のページ(`頁` と `ページ` のどちらでも。無ければ `1`)
+fn page_of(row: &std::collections::BTreeMap<String, rusqlite::types::Value>) -> String {
+    for name in PAGE_NAMES {
+        if let Some(value) = row.get(name) {
+            let text = as_text(value);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    "1".into()
+}
+
+type Rows = Vec<crate::plate_source::Row>;
+
+/// 期間と**ロット№の当たり方**で、明細の行を読む。
+///
+/// 当たり方を関数で渡すのは、全角・小文字を揃えてから頭を比べるためです
+/// ── SQL の `LIKE` では書けません。SQLの中から呼ぶので、**当たらない行は
+/// 持ってきません**。`lines` が空なら、置いてある表のライン全部です。
+pub fn lot_rows(
+    path: &Path,
+    lines: &[String],
+    start: jiff::civil::Date,
+    end: jiff::civil::Date,
+    wanted: &str,
+    seconds: f64,
+    cap: usize,
+) -> (Readout, Rows, bool) {
+    let mut out = Readout {
+        status: Status::Ok,
+        path: path.to_path_buf(),
+        detail: String::new(),
+        seconds,
+        lines: Vec::new(),
+    };
+    if !is_sqlite(path) {
+        out.status = Status::Access;
+        return (out, Vec::new(), false);
+    }
+    let exists = path.is_file();
+    let reachable = exists || path.parent().map(|p| p.is_dir()).unwrap_or(false);
+    if !exists {
+        out.status = if reachable {
+            Status::Missing
+        } else {
+            Status::Unreachable
+        };
+        return (out, Vec::new(), false);
+    }
+
+    let (sender, receiver) = mpsc::channel();
+    let uri = uri_of(path);
+    let wait = Duration::from_secs_f64(seconds);
+    let (lines, wanted) = (lines.to_vec(), wanted.to_string());
+    std::thread::spawn(move || {
+        let found = read_lots(&uri, &lines, start, end, &wanted, wait, cap);
+        let _ = sender.send(found);
+    });
+
+    match receiver.recv_timeout(wait) {
+        Ok(Ok((names, rows, truncated))) => {
+            out.lines = names;
+            crate::log::info(format!(
+                "共有の日報データから {} 行(ライン {})",
+                rows.len(),
+                if out.lines.is_empty() {
+                    "(なし)".into()
+                } else {
+                    out.lines.join("／")
+                }
+            ));
+            (out, rows, truncated)
+        }
+        Ok(Err(reason)) => {
+            crate::log::warn(format!(
+                "共有の日報データを読めませんでした {}: {reason}",
+                path.display()
+            ));
+            out.status = Status::Error;
+            out.detail = reason.to_string();
+            (out, Vec::new(), false)
+        }
+        Err(_) => {
+            crate::log::warn(format!(
+                "共有の日報データを {seconds}秒で読み終われませんでした: {}",
+                path.display()
+            ));
+            out.status = Status::Timeout;
+            (out, Vec::new(), false)
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn read_lots(
+    uri: &str,
+    lines: &[String],
+    start: jiff::civil::Date,
+    end: jiff::civil::Date,
+    wanted: &str,
+    wait: Duration,
+    cap: usize,
+) -> rusqlite::Result<(Vec<String>, Rows, bool)> {
+    use std::collections::BTreeMap;
+
+    let conn = rusqlite::Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.busy_timeout(wait)?;
+    let flags = rusqlite::functions::FunctionFlags::SQLITE_UTF8
+        | rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC;
+    conn.create_scalar_function("in_span", 1, flags, move |ctx| {
+        let text: String = ctx.get_raw(0).as_str().unwrap_or("").to_string();
+        let found = parse_report_date(&text);
+        Ok(matches!(found, Some(day) if day >= start && day <= end) as i64)
+    })?;
+    let needle = wanted.to_string();
+    conn.create_scalar_function("lot_hit", 1, flags, move |ctx| {
+        let text: String = ctx.get_raw(0).as_str().unwrap_or("").to_string();
+        Ok(crate::plate_lot::tidy_lot(&text).starts_with(&needle) as i64)
+    })?;
+
+    let names = table_lines(&conn)?;
+    let mut rows: Rows = Vec::new();
+    let mut truncated = false;
+    for line in &names {
+        if !lines.is_empty() && !lines.contains(line) {
+            continue;
+        }
+        let header_table = format!("{HEADER_PREFIX}{line}");
+        let detail_table = format!("{DETAIL_PREFIX}{line}");
+
+        // 見出し(その直・そのページの作業者と昼稼働)
+        let mut heads: BTreeMap<(String, String, String), Vec<(String, String)>> = BTreeMap::new();
+        {
+            let sql = format!(
+                "SELECT * FROM {} WHERE in_span(\"報告日\")",
+                quote(&header_table)
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let columns: Vec<String> = stmt.column_names().map(|n| n.to_string()).collect();
+            let mut found = stmt.query([])?;
+            while let Some(row) = found.next()? {
+                let values = row_values(row, &columns)?;
+                let stamp = values.get("報告日").map(as_text).unwrap_or_default();
+                let shift = values.get("直").map(as_text).unwrap_or_default();
+                let page = page_of(&values);
+                let head = HEADER_MAP
+                    .iter()
+                    .map(|(name, label)| {
+                        (
+                            label.to_string(),
+                            values.get(*name).map(as_text).unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                heads.insert((stamp, shift, page), head);
+            }
+        }
+        if heads.is_empty() {
+            continue;
+        }
+
+        // 明細(当たった行だけ)
+        let left = cap + 1 - rows.len();
+        let sql = format!(
+            "SELECT * FROM {} WHERE in_span(\"報告日\") AND lot_hit(\"LOT\") LIMIT ?",
+            quote(&detail_table)
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let columns: Vec<String> = stmt.column_names().map(|n| n.to_string()).collect();
+        let mut found = stmt.query([left as i64])?;
+        while let Some(row) = found.next()? {
+            let values = row_values(row, &columns)?;
+            let stamp = values.get("報告日").map(as_text).unwrap_or_default();
+            let shift = values.get("直").map(as_text).unwrap_or_default();
+            let page = page_of(&values);
+            let Some(head) = heads.get(&(stamp.clone(), shift.clone(), page.clone())) else {
+                continue; // 見出しの無い明細は紙の鍵にならない
+            };
+            let day = parse_report_date(&stamp);
+            let mut one = crate::plate_source::Row::new();
+            one.insert(
+                "日付".into(),
+                day.map(crate::plate_source::date_text).unwrap_or(stamp),
+            );
+            let name = values.get("ライン").map(as_text).unwrap_or_default();
+            one.insert(
+                "ライン".into(),
+                if name.is_empty() { line.clone() } else { name },
+            );
+            one.insert("直".into(), shift);
+            one.insert("ページ".into(), page);
+            one.insert(
+                "行".into(),
+                values.get("行番号").map(as_text).unwrap_or_default(),
+            );
+            for (name, label) in DETAIL_MAP {
+                if let Some(value) = values.get(name) {
+                    one.insert(label.to_string(), as_text(value));
+                }
+            }
+            for (label, value) in head {
+                one.insert(label.clone(), value.clone());
+            }
+            rows.push(one);
+        }
+        if rows.len() > cap {
+            truncated = true;
+            rows.truncate(cap);
+            return Ok((names, rows, truncated));
+        }
+    }
+    Ok((names, rows, truncated))
+}
+
+fn row_values(
+    row: &rusqlite::Row,
+    columns: &[String],
+) -> rusqlite::Result<std::collections::BTreeMap<String, rusqlite::types::Value>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (at, name) in columns.iter().enumerate() {
+        out.insert(name.clone(), row.get::<_, rusqlite::types::Value>(at)?);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

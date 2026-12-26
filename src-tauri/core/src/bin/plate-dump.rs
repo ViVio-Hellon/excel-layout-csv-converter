@@ -6,11 +6,13 @@
 //! ```text
 //! cargo run -p xlcsv-core --bin plate-dump -- 一覧 <参照パス> [共有DB]
 //! cargo run -p xlcsv-core --bin plate-dump -- 紙   <参照パス> <ライン> <日付> <直> <頁>
+//! cargo run -p xlcsv-core --bin plate-dump -- 紙読み <紙の道>
+//! cargo run -p xlcsv-core --bin plate-dump -- ロット <参照パス> <ライン|*> <開始> <終了> <ロット> [共有DB]
 //! ```
 
 use std::path::{Path, PathBuf};
 
-use xlcsv_core::{plate_paper, plate_source, report_db};
+use xlcsv_core::{plate_lot, plate_paper, plate_source, report_db};
 
 /// `/api/plate` が返すものと同じ形(`ok` `base` `problem` は呼ぶ側で足します)
 fn 一覧(base: &Path, db: Option<PathBuf>) -> serde_json::Value {
@@ -51,8 +53,66 @@ fn main() {
                 "path": found.map(|p| p.display().to_string()).unwrap_or_default()
             })
         }
+        Some("紙読み") => {
+            let sheet = plate_paper::read(Path::new(&args[1]));
+            match sheet {
+                None => serde_json::Value::Null,
+                Some(sheet) => serde_json::json!({
+                    "line": sheet.line, "shift": sheet.shift, "page": sheet.page,
+                    "worker": sheet.worker, "stamp": sheet.stamp,
+                    "excluded": sheet.excluded(),
+                    "columns": sheet.columns,
+                    "rows": sheet.rows,
+                }),
+            }
+        }
+        Some("ロット") => {
+            let lines: Vec<String> = if args[2] == "*" {
+                Vec::new()
+            } else {
+                vec![args[2].clone()]
+            };
+            let start = plate_source::parse_date(&args[3]).expect("開始日を読めません");
+            let end = plate_source::parse_date(&args[4]).expect("終了日を読めません");
+            let shared = args.get(6).filter(|s| !s.is_empty()).map(PathBuf::from);
+            match plate_lot::search(
+                Path::new(&args[1]),
+                &lines,
+                start,
+                end,
+                &args[5],
+                shared.as_deref(),
+            ) {
+                Ok(found) => found.as_json(),
+                Err(bad) => serde_json::json!({"bad": bad.message, "field": bad.field}),
+            }
+        }
+        Some("ロット番号") => serde_json::json!({"tidy": plate_lot::tidy_lot(&args[1])}),
+        Some("ロットCSV") => {
+            // 探して、そのまま CSV に書きます(Python 版とバイトでくらべるため)
+            let lines: Vec<String> = if args[2] == "*" {
+                Vec::new()
+            } else {
+                vec![args[2].clone()]
+            };
+            let start = plate_source::parse_date(&args[3]).expect("開始日を読めません");
+            let end = plate_source::parse_date(&args[4]).expect("終了日を読めません");
+            let shared = args.get(7).filter(|s| !s.is_empty()).map(PathBuf::from);
+            let found = plate_lot::search(
+                Path::new(&args[1]),
+                &lines,
+                start,
+                end,
+                &args[5],
+                shared.as_deref(),
+            )
+            .expect("探せません");
+            let (path, rows) =
+                plate_lot::write_csv(&found, Path::new(&args[6]), start, end).expect("書けません");
+            serde_json::json!({"path": path.display().to_string(), "rows": rows})
+        }
         _ => {
-            eprintln!("使い方: plate-dump 一覧|紙 …");
+            eprintln!("使い方: plate-dump 一覧|紙|紙読み|ロット|ロット番号|ロットCSV …");
             std::process::exit(2);
         }
     };

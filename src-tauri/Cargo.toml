@@ -8,7 +8,7 @@ members = ["core"]
 
 [package]
 name = "excel-csv-converter-desktop"
-version = "1.21.0"
+version = "1.22.0"
 edition = "2021"
 publish = false
 
