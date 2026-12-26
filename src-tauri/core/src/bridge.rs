@@ -8,8 +8,8 @@
 //!                                                      ◀──標準出力──
 //! ```
 //!
-//! やりとりの形は `bridge.py` の説明と同じです ── 1件 = 見出し1行(JSON)
-//! + 本文(見出しの `len` バイト)。本文を JSON に埋めないのは、ブック1冊が
+//! やりとりの形は `bridge.py` の説明と同じです ── 1件は、見出し1行(JSON)の
+//! あとに本文(見出しの `len` バイト)。本文を JSON に埋めないのは、ブック1冊が
 //! 数十MBになるためです。
 //!
 //! 知らせ(`event`)は3つ: `started`(準備ができた)/ `quit`(終わってよい)/
@@ -105,6 +105,14 @@ impl Bridge {
             on_quit: Mutex::new(None),
             on_lost: Mutex::new(None),
         })
+    }
+
+    /// Python を起こさないままの橋。**起動できないときと試験のため**で、
+    /// 中継は「本体が動いていません」になります(待ちません)。
+    pub fn stopped(root: PathBuf) -> Arc<Self> {
+        let it = Self::new(root, String::new());
+        it.state.lock().expect("状態を見られません").phase = Phase::Ended;
+        it
     }
 
     pub fn root(&self) -> &Path {
@@ -214,7 +222,12 @@ impl Bridge {
         );
     }
 
-    fn spawn(self: &Arc<Self>, program: &str, args: &[String], script: &Path) -> std::io::Result<()> {
+    fn spawn(
+        self: &Arc<Self>,
+        program: &str,
+        args: &[String],
+        script: &Path,
+    ) -> std::io::Result<()> {
         let mut command = Command::new(program);
         command
             .args(args)
@@ -475,7 +488,12 @@ pub fn new_token() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{:x}{:x}{:x}", now, std::process::id(), &now.wrapping_mul(2654435761))
+    format!(
+        "{:x}{:x}{:x}",
+        now,
+        std::process::id(),
+        &now.wrapping_mul(2654435761)
+    )
 }
 
 #[cfg(test)]

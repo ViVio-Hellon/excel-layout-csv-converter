@@ -86,6 +86,7 @@ class VersionAgreementTests(unittest.TestCase):
         src-tauri/tauri.conf.json 窓(デスクトップ版)の版
         src-tauri/Cargo.toml     exe の版(Windowsのプロパティに出る)
         src-tauri/Cargo.lock     ↑を書き写したもの(**忘れると CI が止まります**)
+        src-tauri/core/Cargo.toml 口(Axum)のクレート
 
     どれか1つを上げ忘れると、「画面は 1.12.0 なのに exe は 1.11.3」に
     なり、どちらが配られているのか分からなくなります。
@@ -96,14 +97,14 @@ class VersionAgreementTests(unittest.TestCase):
     def _json_version(self, name: str) -> str:
         return json.loads((self.ROOT / name).read_text(encoding="utf-8"))["version"]
 
-    def _cargo_version(self) -> str:
-        for line in (self.ROOT / "src-tauri" / "Cargo.toml") \
+    def _cargo_version(self, where: str = "src-tauri/Cargo.toml") -> str:
+        for line in (self.ROOT / where) \
                 .read_text(encoding="utf-8").splitlines():
             if line.startswith("version"):
                 return line.split("=", 1)[1].strip().strip('"')
         return ""
 
-    def _lock_version(self) -> str:
+    def _lock_version(self, package: str = "excel-csv-converter-desktop") -> str:
         """`Cargo.lock` に書かれた、このツール自身の版。
 
         `cargo` は `Cargo.toml` の版を lock にも写します。上げ忘れると
@@ -112,7 +113,7 @@ class VersionAgreementTests(unittest.TestCase):
         """
         text = (self.ROOT / "src-tauri" / "Cargo.lock").read_text(
             encoding="utf-8")
-        at = text.index('name = "excel-csv-converter-desktop"')
+        at = text.index(f'name = "{package}"')
         for line in text[at:].splitlines()[1:4]:
             if line.startswith("version"):
                 return line.split("=", 1)[1].strip().strip('"')
@@ -124,6 +125,9 @@ class VersionAgreementTests(unittest.TestCase):
         self.assertEqual(self._json_version("src-tauri/tauri.conf.json"), app)
         self.assertEqual(self._cargo_version(), app)
         self.assertEqual(self._lock_version(), app)
+        # 口(Axum)のクレートも同じ版にします
+        self.assertEqual(self._cargo_version("src-tauri/core/Cargo.toml"), app)
+        self.assertEqual(self._lock_version("xlcsv-core"), app)
 
 
 class ExeVersionTests(unittest.TestCase):
@@ -228,8 +232,8 @@ class ExeVersionTests(unittest.TestCase):
 
     def test_窓が渡す版はexeの版そのもの(self) -> None:
         """Rust 側が `CARGO_PKG_VERSION` を渡しています。"""
-        rust = (Path(__file__).resolve().parent.parent / "src-tauri" / "src"
-                / "bridge.rs").read_text(encoding="utf-8")
+        rust = (Path(__file__).resolve().parent.parent / "src-tauri" / "core"
+                / "src" / "bridge.rs").read_text(encoding="utf-8")
         self.assertIn('.env("XLCSV_EXE_VERSION", env!("CARGO_PKG_VERSION"))',
                       rust)
 

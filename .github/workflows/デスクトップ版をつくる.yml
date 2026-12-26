@@ -55,7 +55,8 @@ jobs:
 
       - name: 版がそろっているか・Rust の試験
         working-directory: src-tauri
-        run: cargo test --locked
+        # 窓(Tauri)と口(xlcsv-core)の両方を見ます
+        run: cargo test --workspace --locked
 
       - name: つくる
         working-directory: src-tauri
@@ -142,6 +143,26 @@ jobs:
           name: ExcelCsvConverter-exe-only-${{ env.VERSION }}
           path: src-tauri/target/release/ExcelCsvConverter.exe
           if-no-files-found: error
+
+  # 口(Axum の Router)は窓を含まないので、**Linux で回せます** ──
+  # Windows のランナーは使った分が10倍で数えられるため、こちらで先に見ます
+  core:
+    name: Rust の試験(口)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: 口の試験
+        working-directory: src-tauri
+        run: cargo test -p xlcsv-core --locked
+      - name: 書き方(fmt と clippy)
+        working-directory: src-tauri
+        run: |
+          cargo fmt -p xlcsv-core -- --check
+          cargo clippy -p xlcsv-core --all-targets -- -D warnings
 
   tests:
     name: Python の試験(業務のところ)

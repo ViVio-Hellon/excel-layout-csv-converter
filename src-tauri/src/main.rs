@@ -6,7 +6,7 @@
 //!
 //! - 窓(WebView2 / WebKitGTK)を出す
 //! - Python を子として起こし、落ちたら理由を窓に出す
-//! - 画面の要求(`app://localhost/…`)を Python の標準入力へ渡す(`bridge.rs`)
+//! - 画面の要求(`app://localhost/…`)を口(`xlcsv-core` の Axum Router)へ渡す
 //! - 2つ目を起こさせない(`runtime/desktop.lock`)
 //! - 終わるときに確かめる(変換中なら訊く)
 //!
@@ -18,8 +18,6 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod bridge;
-mod pages;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,8 +25,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use bridge::{Bridge, Phase};
-use tauri::http::{Request, Response};
+use xlcsv_core::bridge::{self, Bridge};
+use xlcsv_core::place;
+use xlcsv_core::router as web;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 
@@ -139,38 +138,6 @@ fn picked_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// ローカル領域(ログ・目印)。Python 側の `app_config.local_root()` と同じ決め方。
-fn local_root(root: &Path) -> PathBuf {
-    if let Ok(found) = std::env::var("XLCSV_LOCAL_DIR") {
-        if !found.trim().is_empty() {
-            return PathBuf::from(found);
-        }
-    }
-    let name = std::fs::read_to_string(root.join("config").join("app.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|conf| {
-            conf.get("local_dir_name")
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "ExcelCsvConverter".into());
-    if let Ok(base) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(base).join(name);
-    }
-    if let Ok(base) = std::env::var("XDG_DATA_HOME") {
-        return PathBuf::from(base).join(name);
-    }
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join(".local")
-        .join("share")
-        .join(name)
-}
-
-fn log_hint(root: &Path) -> String {
-    local_root(root).join("logs").display().to_string()
-}
-
 /// **2つ目を起動させない**ための錠(OS のファイルロック)。取れたら握ったまま返します。
 ///
 /// 多重起動の防止は `tauri-plugin-single-instance` がしますが、その仕組みは
@@ -178,7 +145,7 @@ fn log_hint(root: &Path) -> String {
 /// 同じ出力先へ2つの Python が書きに行かないよう、ここでも止めます。
 /// 錠はプロセスが終われば OS が外すので、落ちても残りません。
 fn take_instance_lock(root: &Path) -> Option<std::fs::File> {
-    let dir = local_root(root).join("runtime");
+    let dir = place::local_root(root).join("runtime");
     let _ = std::fs::create_dir_all(&dir);
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -189,112 +156,6 @@ fn take_instance_lock(root: &Path) -> Option<std::fs::File> {
     match file.try_lock() {
         Ok(()) => Some(file),
         Err(_) => None,
-    }
-}
-
-fn html(status: u16, body: String) -> Response<Vec<u8>> {
-    Response::builder()
-        .status(status)
-        .header("Content-Type", "text/html; charset=utf-8")
-        .header("Cache-Control", "no-store")
-        .body(body.into_bytes())
-        .unwrap()
-}
-
-fn json_error(status: u16, reason: &str, detail: &str) -> Response<Vec<u8>> {
-    let body = serde_json::json!({"ok": false, "reason": reason, "detail": detail});
-    Response::builder()
-        .status(status)
-        .header("Content-Type", "application/json; charset=utf-8")
-        .body(serde_json::to_vec(&body).unwrap())
-        .unwrap()
-}
-
-/// 画面からの要求1件を Python へ渡します。
-fn handle(bridge: &Bridge, request: Request<Vec<u8>>) -> Response<Vec<u8>> {
-    let uri = request.uri().clone();
-    let path = uri.path().to_string();
-    let wants_page = request.method() == "GET"
-        && !path.starts_with("/api/")
-        && !path.starts_with("/static/");
-
-    if bridge.phase() == Phase::Starting {
-        // 画面なら少しだけ待ち、まだなら「起動しています」を出して読み直して
-        // もらいます。画面以外(静的ファイル・API)は始まるまで待ちます
-        let limit = if wants_page {
-            Duration::from_millis(400)
-        } else {
-            Duration::from_secs(120)
-        };
-        if !bridge.wait_started(limit) && bridge.phase() == Phase::Starting {
-            return html(200, pages::starting());
-        }
-    }
-    if bridge.phase() != Phase::Started {
-        if wants_page || path == "/" {
-            return html(
-                503,
-                pages::failure(
-                    bridge.failure().as_ref(),
-                    &bridge.python(),
-                    &bridge.stderr_tail(),
-                    &log_hint(bridge.root()),
-                ),
-            );
-        }
-        return json_error(503, "本体が動いていません", "このツールを開き直してください");
-    }
-
-    if request.body().len() > bridge::MAX_BODY {
-        return json_error(413, "大きすぎます", bridge::TOO_LARGE_MESSAGE);
-    }
-
-    let host = uri.host().unwrap_or("app.localhost").to_string();
-    let mut headers: Vec<(String, String)> = request
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
-        .collect();
-    headers.push(("Host".into(), host));
-
-    match bridge.call(
-        request.method().as_str(),
-        &path,
-        uri.query().unwrap_or(""),
-        headers,
-        request.body(),
-    ) {
-        Ok(reply) => {
-            let mut builder = Response::builder().status(reply.status);
-            for (k, v) in &reply.headers {
-                // 長さと転送の方法は WebView が自分で決めます
-                if k.eq_ignore_ascii_case("content-length")
-                    || k.eq_ignore_ascii_case("transfer-encoding")
-                {
-                    continue;
-                }
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            builder
-                .body(reply.body)
-                .unwrap_or_else(|_| json_error(500, "応答を組み立てられません", ""))
-        }
-        Err(reason) => {
-            if wants_page {
-                html(
-                    503,
-                    pages::failure(
-                        bridge.failure().as_ref(),
-                        &bridge.python(),
-                        &bridge.stderr_tail(),
-                        &log_hint(bridge.root()),
-                    ),
-                )
-            } else {
-                json_error(503, "本体が答えません", &reason)
-            }
-        }
     }
 }
 
@@ -401,9 +262,13 @@ fn exit_soon(app: AppHandle) {
 
 fn main() {
     let root = app_root();
-    let bridge = Bridge::new(root, bridge::new_token());
+    let bridge = Bridge::new(root.clone(), bridge::new_token());
 
-    let for_protocol = bridge.clone();
+    // **口は1つ**(`xlcsv-core` の Axum Router)。窓はそれを
+    // **ソケットを開かずに**呼びます ── ポートの取り合いもファイアウォールの
+    // 警告もありません。ブラウザ版は同じ Router を `serve()` で出します
+    let routes = web::router(web::Shared { bridge: bridge.clone(), root: root.clone() });
+
     let for_close = bridge.clone();
     let for_setup = bridge.clone();
     let for_exit = bridge.clone();
@@ -420,9 +285,15 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol(SCHEME, move |_ctx, request, responder| {
-            let bridge = for_protocol.clone();
-            // 要求ごとに別のスレッドで答えます(画面は心拍・進捗・操作を同時に出します)
-            thread::spawn(move || responder.respond(handle(&bridge, request)));
+            let routes = routes.clone();
+            // 要求ごとに別のスレッドで答えます(画面は心拍・進捗・操作を同時に出します)。
+            // Router は非同期なので、そのスレッドの中だけで回します
+            thread::spawn(move || {
+                let turn = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("応答の仕組みを作れません");
+                responder.respond(turn.block_on(web::call(&routes, request)));
+            });
         })
         .invoke_handler(tauri::generate_handler![close_window, is_desktop])
         .on_window_event(move |window, event| {

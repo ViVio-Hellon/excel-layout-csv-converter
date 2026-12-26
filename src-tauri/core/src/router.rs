@@ -1,0 +1,247 @@
+//! 口を1つにまとめる ── **Axum の Router**
+//!
+//! 第0段では、`/static/` だけを exe の中から出し、残りは Python へ中継します
+//! (画面の `/` は版の帯と合言葉を差し込むので、まだ Python 側)。段を追って
+//! `/api/…` をこちらへ移していきます ── **画面と口の形は変えません**。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::{to_bytes, Body};
+use axum::extract::{Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use tower::ServiceExt;
+
+use crate::bridge::{self, Bridge, Phase};
+use crate::{assets, pages, place};
+
+/// 画面(`/`)を待つ上限。これを過ぎたら「起動しています」を出して、
+/// 画面側に読み直してもらいます
+const PAGE_WAIT: Duration = Duration::from_millis(400);
+
+/// 画面以外(API・ファイル)が準備を待つ上限
+const CALL_WAIT: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+pub struct Shared {
+    pub bridge: Arc<Bridge>,
+    /// ツールの置き場所(記録の在りかを案内するため)
+    pub root: PathBuf,
+}
+
+pub fn router(shared: Shared) -> Router {
+    Router::new()
+        .route("/static/{*path}", get(static_file))
+        .fallback(proxy)
+        .with_state(shared)
+}
+
+fn plain(status: u16, kind: &str, body: Vec<u8>) -> Response {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", kind)
+        .header("Cache-Control", "no-store")
+        .body(Body::from(body))
+        .expect("応答を組み立てられません")
+}
+
+fn html(status: u16, body: String) -> Response {
+    plain(status, "text/html; charset=utf-8", body.into_bytes())
+}
+
+/// 断りは**理由を必ず添えます**(Python 側 `converter/wire.py` の `refuse` と同じ形)
+fn refuse(status: u16, reason: &str, detail: &str) -> Response {
+    let body = serde_json::json!({"ok": false, "reason": reason, "detail": detail});
+    plain(
+        status,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&body).expect("断りを組み立てられません"),
+    )
+}
+
+/// `/static/…` ── **exe の中から**出します
+async fn static_file(axum::extract::Path(path): axum::extract::Path<String>) -> Response {
+    match assets::get(&path) {
+        Some(data) => plain(200, &assets::content_type(&path), data.into_owned()),
+        None => refuse(404, "そのファイルはありません", &path),
+    }
+}
+
+/// 残り全部 ── Python へ中継します
+async fn proxy(State(shared): State<Shared>, request: Request) -> Response {
+    let bridge = shared.bridge.as_ref();
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let path = uri.path().to_string();
+    let wants_page = method == "GET" && !path.starts_with("/api/");
+
+    if bridge.phase() == Phase::Starting {
+        let limit = if wants_page { PAGE_WAIT } else { CALL_WAIT };
+        if !bridge.wait_started(limit) && bridge.phase() == Phase::Starting {
+            return html(200, pages::starting());
+        }
+    }
+    if bridge.phase() != Phase::Started {
+        if wants_page {
+            return html(503, failure_page(&shared));
+        }
+        return refuse(
+            503,
+            "本体が動いていません",
+            "このツールを開き直してください",
+        );
+    }
+
+    let host = uri.host().unwrap_or("app.localhost").to_string();
+    let mut headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
+        .collect();
+    headers.push(("Host".into(), host));
+
+    let body = match to_bytes(request.into_body(), bridge::MAX_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => return refuse(413, "大きすぎます", bridge::TOO_LARGE_MESSAGE),
+    };
+
+    match bridge.call(
+        method.as_str(),
+        &path,
+        uri.query().unwrap_or(""),
+        headers,
+        &body,
+    ) {
+        Ok(reply) => {
+            let mut builder = Response::builder().status(reply.status);
+            for (k, v) in &reply.headers {
+                // 長さと転送の方法は運び手(WebView / Axum)が決めます
+                if k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("transfer-encoding")
+                {
+                    continue;
+                }
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+            builder
+                .body(Body::from(reply.body))
+                .unwrap_or_else(|_| refuse(500, "応答を組み立てられません", ""))
+        }
+        Err(reason) => {
+            if wants_page {
+                html(503, failure_page(&shared))
+            } else {
+                refuse(503, "本体が答えません", &reason)
+            }
+        }
+    }
+}
+
+fn failure_page(shared: &Shared) -> String {
+    let bridge = shared.bridge.as_ref();
+    pages::failure(
+        bridge.failure().as_ref(),
+        &bridge.python(),
+        &bridge.stderr_tail(),
+        &place::log_hint(&shared.root),
+    )
+}
+
+/// **ソケットを開かずに**1件通す(窓から使います)。
+///
+/// 窓(`src/main.rs`)は独自の宛先 `app://localhost/…` で要求を受け取り、
+/// これを呼びます ── ポートを1つも開かないのはこのためです。
+pub async fn call(router: &Router, request: http::Request<Vec<u8>>) -> http::Response<Vec<u8>> {
+    let request = request.map(Body::from);
+    let response = router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("Router は失敗しません");
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, bridge::MAX_BODY).await.unwrap_or_default();
+    http::Response::from_parts(parts, bytes.to_vec())
+}
+
+/// 127.0.0.1 で待ち受ける(ブラウザ版・確かめ用)。**外からは繋がりません。**
+pub async fn serve(router: Router, port: u16) -> std::io::Result<()> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    eprintln!("http://{}/", listener.local_addr()?);
+    axum::serve(listener, router).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Python を起こさない Router(中継は「動いていません」になります)
+    fn 試験用() -> Router {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        router(Shared {
+            bridge: Bridge::stopped(root.clone()),
+            root,
+        })
+    }
+
+    async fn 取る(path: &str) -> http::Response<Vec<u8>> {
+        let request = http::Request::builder().uri(path).body(Vec::new()).unwrap();
+        call(&試験用(), request).await
+    }
+
+    #[tokio::test]
+    async fn 画面のファイルはexeから出る() {
+        let got = 取る("/static/js/app.js").await;
+        assert_eq!(got.status(), 200);
+        assert_eq!(
+            got.headers()["Content-Type"],
+            "text/javascript; charset=utf-8"
+        );
+        // 画面は毎回読み直させます(古い JS が残ると直したはずの不具合が戻ります)
+        assert_eq!(got.headers()["Cache-Control"], "no-store");
+        assert_eq!(
+            got.body().as_slice(),
+            std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/static/js/app.js")
+            )
+            .unwrap()
+            .as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn 無いファイルは理由を添えて断る() {
+        let got = 取る("/static/js/ない.js").await;
+        assert_eq!(got.status(), 404);
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["reason"], "そのファイルはありません");
+    }
+
+    #[tokio::test]
+    async fn 上の階層は取れない() {
+        for path in ["/static/../bridge.py", "/static/js/../../../etc/passwd"] {
+            let got = 取る(path).await;
+            assert_ne!(got.status(), 200, "{path} が通ってしまいました");
+        }
+    }
+
+    #[tokio::test]
+    async fn 本体が動いていなければapiは断る() {
+        let got = 取る("/api/health").await;
+        assert_eq!(got.status(), 503);
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["ok"], false);
+    }
+
+    #[tokio::test]
+    async fn 本体が動いていなければ画面は理由を出す() {
+        let got = 取る("/").await;
+        assert_eq!(got.status(), 503);
+        let text = String::from_utf8_lossy(got.body()).to_string();
+        assert!(text.contains("<html"), "画面は HTML で返します");
+    }
+}

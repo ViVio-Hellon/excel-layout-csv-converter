@@ -81,7 +81,11 @@ pub fn failure(found: Option<&Failure>, python: &str, stderr: &[String], log_hin
          </div></body></html>",
         escape(&message),
         escape(&hint),
-        escape(if python.is_empty() { "(見つかりません)" } else { python }),
+        escape(if python.is_empty() {
+            "(見つかりません)"
+        } else {
+            python
+        }),
         escape(&log_dir),
         tail
     )
@@ -121,7 +125,10 @@ mod tests {
 
     #[test]
     fn 危ない字はそのまま出さない() {
-        let found = Failure { message: "<script>x</script>".into(), ..Failure::default() };
+        let found = Failure {
+            message: "<script>x</script>".into(),
+            ..Failure::default()
+        };
         let html = failure(Some(&found), "", &[], "");
         assert!(!html.contains("<script>x"));
         assert!(html.contains("&lt;script&gt;"));

@@ -1,0 +1,30 @@
+//! 画面の口 ── **Axum の Router 1つ**。窓(Tauri)は知りません。
+//!
+//! 第0段(土台)のいまの姿です。
+//!
+//! ```text
+//!   画面(HTML/CSS/JS)
+//!        │
+//!        ├─ /static/…  ──▶ **exe の中から**出します(`assets`)
+//!        │
+//!        └─ それ以外    ──▶ Python へ中継(`bridge` → `bridge.py`)
+//!                            画面(`/`)・API・設定は当面そのまま
+//! ```
+//!
+//! **運び方は2通り、口は1つ**です。
+//!
+//! | | 運び方 | 使うところ |
+//! |---|---|---|
+//! | 窓 | `call()` ── Router を**直に**呼ぶ(ソケットを開かない) | デスクトップ版 |
+//! | 待ち受け | `serve()` ── `127.0.0.1` の空きポート | ブラウザ版・確かめ |
+//!
+//! どちらも同じ `router()` を通るので、**処理を2通り持ちません**。
+
+pub mod assets;
+pub mod bridge;
+pub mod pages;
+pub mod place;
+pub mod router;
+
+pub use bridge::{Bridge, Phase};
+pub use router::{call, router, serve};

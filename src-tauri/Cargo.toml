@@ -1,9 +1,14 @@
 # デスクトップ版の外枠(Rust / Tauri)。**業務の処理は Python**(`bridge.py`)が持つ。
 # ここが持つのは: 窓・Python の起動と監視・多重起動の防止・終了の確認。
 # 詳しくは docs/デスクトップ版.md
+# 画面の口(Axum)は `core/` にあります ── 窓を含まないので、手元(Linux)でも
+# `cargo test -p xlcsv-core` が回ります
+[workspace]
+members = ["core"]
+
 [package]
 name = "excel-csv-converter-desktop"
-version = "1.17.1"
+version = "1.18.0"
 edition = "2021"
 publish = false
 
@@ -26,6 +31,8 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+xlcsv-core = { path = "core" }
+tokio = { version = "1", features = ["rt"] }
 
 [profile.release]
 opt-level = "s"

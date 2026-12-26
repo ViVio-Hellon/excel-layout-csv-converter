@@ -1,0 +1,28 @@
+# 業務の口そのもの(Axum の Router)。**窓(Tauri)から切り離してあります。**
+#
+# 【なぜ別のクレートか】
+# Tauri を含むと、Linux では GTK が要るためビルドも試験もできません
+# (CI の Windows でしか回せない)。口とつなぎをここへ出しておけば、
+# **手元(Linux)で `cargo test -p xlcsv-core` が回ります** ── 直すたびに
+# Windows を待たずに済みます。
+#
+# ここは窓を知りません。窓は `../src/main.rs`。
+[package]
+name = "xlcsv-core"
+version = "1.18.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
+tower = { version = "0.5", features = ["util"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+tokio = { version = "1", features = ["rt", "net", "macros"] }
+rust-embed = { version = "8", features = ["debug-embed"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
