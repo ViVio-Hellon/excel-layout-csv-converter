@@ -19,14 +19,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 
-from converter import flash_report
-
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from converter import flash_report                     # noqa: E402
 #: 突き合わせの基準になる時刻。**両方に同じものを渡します**
 NOW = "2026-11-26T17:00:00"
 ZONE = f"{NOW}[Asia/Tokyo]"

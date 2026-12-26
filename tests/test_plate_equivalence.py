@@ -16,12 +16,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
-from ._web import WebCase
-
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from tests._web import WebCase                         # noqa: E402
 
 
 def _lines(base: Path, line: str, month: str, day: str) -> None:
