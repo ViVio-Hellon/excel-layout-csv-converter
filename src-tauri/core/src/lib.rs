@@ -36,7 +36,9 @@ pub mod plate_source;
 pub mod report_db;
 pub mod router;
 pub mod settings;
+pub mod tally;
 pub mod xlsx;
+pub mod xlsx_read;
 
 pub use bridge::{Bridge, Phase};
 pub use router::{bind, call, router, serve, serve_on};
