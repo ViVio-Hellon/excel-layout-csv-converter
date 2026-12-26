@@ -132,6 +132,7 @@ async fn proxy(State(shared): State<Shared>, request: Request) -> Response {
                 .unwrap_or_else(|_| refuse(500, "応答を組み立てられません", ""))
         }
         Err(reason) => {
+            crate::log::warn(format!("{method} {path} に答えられません: {reason}"));
             if wants_page {
                 html(503, failure_page(&shared))
             } else {
@@ -167,11 +168,30 @@ pub async fn call(router: &Router, request: http::Request<Vec<u8>>) -> http::Res
     http::Response::from_parts(parts, bytes.to_vec())
 }
 
-/// 127.0.0.1 で待ち受ける(ブラウザ版・確かめ用)。**外からは繋がりません。**
-pub async fn serve(router: Router, port: u16) -> std::io::Result<()> {
+/// 待ち受けの口(開いたポートが分かります)
+pub struct Bound {
+    pub listener: tokio::net::TcpListener,
+    pub port: u16,
+}
+
+/// 127.0.0.1 で待ち受け口を取ります。**外からは繋がりません**
+/// (`0` を渡すと、空いているところを OS に選ばせます)。
+pub async fn bind(port: u16) -> std::io::Result<Bound> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    eprintln!("http://{}/", listener.local_addr()?);
+    let port = listener.local_addr()?.port();
+    Ok(Bound { listener, port })
+}
+
+/// 取った口で待ち受けます(ブラウザ版)。
+pub async fn serve_on(listener: tokio::net::TcpListener, router: Router) -> std::io::Result<()> {
     axum::serve(listener, router).await
+}
+
+/// 取って、待ち受けるところまで(確かめ用)。
+pub async fn serve(router: Router, port: u16) -> std::io::Result<()> {
+    let bound = bind(port).await?;
+    eprintln!("http://127.0.0.1:{}/", bound.port);
+    serve_on(bound.listener, router).await
 }
 
 #[cfg(test)]

@@ -40,3 +40,48 @@ pub fn local_root(root: &Path) -> PathBuf {
 pub fn log_hint(root: &Path) -> String {
     local_root(root).join("logs").display().to_string()
 }
+
+/// **2つ目を起動させない**ための錠(OS のファイルロック)。取れたら握ったまま返します。
+///
+/// 多重起動の防止は `tauri-plugin-single-instance` がしますが、その仕組みは
+/// OS ごとに違い(Linux は D-Bus)、使えない環境では黙って素通しになります。
+/// 同じ出力先へ2つの Python が書きに行かないよう、ここでも止めます。
+/// 錠はプロセスが終われば OS が外すので、落ちても残りません。
+///
+/// 窓(デスクトップ版)もブラウザ版(`--browser`)も**同じ錠**を使います ──
+/// 2つの画面が同じ出力先へ書きに行かないようにするためです。
+pub fn take_instance_lock(root: &Path) -> Option<std::fs::File> {
+    let dir = local_root(root).join("runtime");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("desktop.lock"))
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 錠は1つしか取れない() {
+        let dir = std::env::temp_dir().join(format!("xlcsv_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XLCSV_LOCAL_DIR", &dir);
+
+        let first = take_instance_lock(&dir);
+        assert!(first.is_some());
+        assert!(take_instance_lock(&dir).is_none(), "2つ目は取れない");
+        drop(first);
+        assert!(take_instance_lock(&dir).is_some(), "1つ目が終われば取れる");
+
+        std::env::remove_var("XLCSV_LOCAL_DIR");
+    }
+}

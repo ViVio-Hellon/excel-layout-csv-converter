@@ -138,27 +138,6 @@ fn picked_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// **2つ目を起動させない**ための錠(OS のファイルロック)。取れたら握ったまま返します。
-///
-/// 多重起動の防止は `tauri-plugin-single-instance` がしますが、その仕組みは
-/// OS ごとに違い(Linux は D-Bus)、使えない環境では黙って素通しになります。
-/// 同じ出力先へ2つの Python が書きに行かないよう、ここでも止めます。
-/// 錠はプロセスが終われば OS が外すので、落ちても残りません。
-fn take_instance_lock(root: &Path) -> Option<std::fs::File> {
-    let dir = place::local_root(root).join("runtime");
-    let _ = std::fs::create_dir_all(&dir);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("desktop.lock"))
-        .ok()?;
-    match file.try_lock() {
-        Ok(()) => Some(file),
-        Err(_) => None,
-    }
-}
-
 // ------------------------------------------------------------------
 // 画面から呼ぶもの(`app/static/js/desktop.js`)
 // ------------------------------------------------------------------
@@ -262,6 +241,18 @@ fn exit_soon(app: AppHandle) {
 
 fn main() {
     let root = app_root();
+    xlcsv_core::log::start(&root);
+    xlcsv_core::log::info(format!(
+        "起動 版{} 置き場所={}",
+        env!("CARGO_PKG_VERSION"),
+        root.display()
+    ));
+
+    // `--browser` は窓を出しません(ブラウザで開きます)
+    if std::env::args().skip(1).any(|arg| arg == "--browser") {
+        xlcsv_core::browser::run(root);
+    }
+
     let bridge = Bridge::new(root.clone(), bridge::new_token());
 
     // **口は1つ**(`xlcsv-core` の Axum Router)。窓はそれを
@@ -305,7 +296,7 @@ fn main() {
             }
         })
         .setup(move |app| {
-            match take_instance_lock(for_setup.root()) {
+            match place::take_instance_lock(for_setup.root()) {
                 Some(lock) => {
                     // 終わるまで握っておきます
                     Box::leak(Box::new(lock));
@@ -437,11 +428,7 @@ mod tests {
         std::env::remove_var("XLCSV_INSIDE_FROM");
         std::fs::remove_dir_all(&nest).unwrap();
 
-        let first = take_instance_lock(&dir);
-        assert!(first.is_some(), "1つ目は錠を取れる");
-        assert!(take_instance_lock(&dir).is_none(), "2つ目は取れない");
-        drop(first);
-        assert!(take_instance_lock(&dir).is_some(), "1つ目が終われば取れる");
+        // 錠そのものの試験は core(`place::take_instance_lock`)にあります
         std::env::remove_var("XLCSV_LOCAL_DIR");
     }
 }
