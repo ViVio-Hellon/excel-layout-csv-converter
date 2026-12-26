@@ -27,6 +27,9 @@ pub mod flash;
 pub mod log;
 pub mod pages;
 pub mod place;
+pub mod plate_paper;
+pub mod plate_source;
+pub mod report_db;
 pub mod router;
 pub mod settings;
 

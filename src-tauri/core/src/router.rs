@@ -4,19 +4,19 @@
 //! (画面の `/` は版の帯と合言葉を差し込むので、まだ Python 側)。段を追って
 //! `/api/…` をこちらへ移していきます ── **画面と口の形は変えません**。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use tower::ServiceExt;
 
 use crate::bridge::{self, Bridge, Phase};
-use crate::{assets, flash, pages, place, settings};
+use crate::{assets, flash, pages, place, plate_paper, plate_source, report_db, settings};
 
 /// 画面(`/`)を待つ上限。これを過ぎたら「起動しています」を出して、
 /// 画面側に読み直してもらいます
@@ -37,6 +37,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/static/{*path}", get(static_file))
         // ここから下は **Rust が答える口**(第1段)。残りは Python へ中継します
         .route("/api/flash", get(flash_route))
+        .route("/api/plate", get(plate_route))
+        .route("/api/plate/paper", post(plate_paper_route))
         .fallback(proxy)
         .with_state(shared)
 }
@@ -173,6 +175,150 @@ async fn flash_route(State(shared): State<Shared>, request: Request) -> Response
         "problem": problem,
         "stale_minutes": flash::STALE_MINUTES,
         "lines": lines.iter().map(|one| one.as_json()).collect::<Vec<_>>(),
+    }))
+}
+
+/// 板データ参照パス。`(場所, 困っていること)` ── 無ければ画面に出します
+fn plate_base(root: &Path) -> Result<PathBuf, String> {
+    let found = settings::load(root);
+    let where_ = found.get("plate_dir");
+    if where_.is_empty() {
+        return Err("板データ参照パスが未設定です(設定タブで指定してください)".into());
+    }
+    let Ok(base) = settings::resolve(root, where_) else {
+        return Err("板データ参照パスの書き方が読めません".into());
+    };
+    if !base.is_dir() {
+        return Err(format!("板データ参照パスが見つかりません: {where_}"));
+    }
+    Ok(base)
+}
+
+/// `/api/plate` ── 参照パスの様子(ラインの一覧と、見せる期間の既定)
+async fn plate_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(problem) = not_ready(&shared, false) {
+        return problem;
+    }
+    if let Some(refusal) = pass_gate(&shared, &request) {
+        return refusal;
+    }
+    let base = match plate_base(&shared.root) {
+        Ok(base) => base,
+        Err(problem) => {
+            return json(serde_json::json!({"ok": false, "problem": problem, "lines": []}))
+        }
+    };
+    let found = plate_source::lines(&base);
+    let (start, end) = plate_source::span(&found);
+    // 共有の日報データ(ロットを探すの本命)。未設定なら `null`
+    let settings = settings::load(&shared.root);
+    let shared_db = settings.get("report_db");
+    let read = if shared_db.is_empty() {
+        serde_json::Value::Null
+    } else {
+        match settings::resolve(&shared.root, shared_db) {
+            Err(_) => serde_json::Value::Null,
+            Ok(path) => {
+                let state = report_db::state(&path, report_db::PEEK_SECONDS);
+                serde_json::json!({
+                    "path": path.display().to_string(),
+                    "ok": state.ok(),
+                    "reason": state.reason(),
+                    "lines": state.lines,
+                })
+            }
+        }
+    };
+    json(serde_json::json!({
+        "ok": true,
+        "base": base.display().to_string(),
+        "problem": "",
+        "lines": found.iter().map(|one| one.as_json()).collect::<Vec<_>>(),
+        "span": {"start": start, "end": end},
+        "max_days": plate_source::MAX_DAYS,
+        "shared": read,
+    }))
+}
+
+/// `/api/plate/paper` ── 「日報を見る」。その行のあるページの紙を別の窓で開く
+///
+/// **ダウンロードはしません**(この端末の既定のブラウザに開かせます)。
+/// 開けるのは参照パスの中だけで、**画面から来た字がそのまま道になることは
+/// ありません** ── ラインは一覧にある名前しか受けません。
+async fn plate_paper_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(problem) = not_ready(&shared, false) {
+        return problem;
+    }
+    if let Some(refusal) = pass_gate(&shared, &request) {
+        return refusal;
+    }
+    let base = match plate_base(&shared.root) {
+        Ok(base) => base,
+        Err(problem) => return refuse(400, "板データを読めません", &problem),
+    };
+    let body = match to_bytes(request.into_body(), bridge::MAX_BODY).await {
+        Ok(bytes) => bytes,
+        Err(_) => return refuse(413, "大きすぎます", bridge::TOO_LARGE_MESSAGE),
+    };
+    let asked: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let text_of = |key: &str| asked[key].as_str().unwrap_or("").trim().to_string();
+
+    let line = text_of("line");
+    if !plate_source::lines(&base)
+        .iter()
+        .any(|one| one.name == line)
+    {
+        return refuse(
+            400,
+            "そのラインはありません",
+            &format!("{line} ── 探し直してください"),
+        );
+    }
+    let Some(day) = plate_source::parse_date(&text_of("date")) else {
+        return refuse(400, "日付が読めません", &text_of("date"));
+    };
+    let (shift, page) = (text_of("shift"), text_of("page"));
+    if shift.is_empty() || page.is_empty() {
+        return refuse(
+            400,
+            "直とページが要ります",
+            &format!(
+                "直={} ページ={}",
+                if shift.is_empty() { "(空)" } else { &shift },
+                if page.is_empty() { "(空)" } else { &page }
+            ),
+        );
+    }
+    let Some(path) = plate_paper::find_page(&base, &line, day, &shift, &page) else {
+        return refuse(
+            404,
+            "その直の日報(印刷用HTML)がありません",
+            &format!(
+                "{} {line} {shift} {page}ページ ── {} に書き出されていないようです\
+                 (日報管理ツールの印刷で残ります)",
+                plate_source::date_text(day),
+                base.join(&line).join(plate_paper::KIND_PRINT).display()
+            ),
+        );
+    };
+    if let Err(reason) = plate_paper::open(&path) {
+        crate::log::warn(format!(
+            "日報を開けませんでした: {} ({reason})",
+            path.display()
+        ));
+        return refuse(500, "開けませんでした", &reason);
+    }
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    crate::log::info(format!("日報を開きました: {}", path.display()));
+    json(serde_json::json!({
+        "ok": true,
+        "path": path.display().to_string(),
+        "name": name,
+        "message": format!("{name} を開きました"),
     }))
 }
 
