@@ -17,7 +17,8 @@ use tower::ServiceExt;
 
 use crate::bridge::{self, Bridge, Phase};
 use crate::{
-    assets, flash, pages, place, plate_lot, plate_paper, plate_source, report_db, settings,
+    assets, flash, pages, place, plate_graph, plate_lot, plate_out, plate_paper, plate_source,
+    report_db, settings,
 };
 
 /// 画面(`/`)を待つ上限。これを過ぎたら「起動しています」を出して、
@@ -41,6 +42,8 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/flash", get(flash_route))
         .route("/api/plate", get(plate_route))
         .route("/api/plate/paper", post(plate_paper_route))
+        .route("/api/plate/graph", post(graph_route))
+        .route("/api/plate/export", post(export_route))
         .route("/api/plate/lots", post(lots_route))
         .route("/api/plate/lots/export", post(lots_export_route))
         .fallback(proxy)
@@ -242,6 +245,220 @@ async fn plate_route(State(shared): State<Shared>, request: Request) -> Response
         "max_days": plate_source::MAX_DAYS,
         "shared": read,
     }))
+}
+
+/// まとめる指定(グラフ・書き出し)。ラインは**一覧にある名前だけ**受けます
+/// ── 画面から来た字をそのままフォルダ名に使うと、`..\..` のような字で
+/// 参照パスの外を読ませられます。
+struct PlateAsk {
+    base: PathBuf,
+    lines: Vec<String>,
+    start: jiff::civil::Date,
+    end: jiff::civil::Date,
+    kind: String,
+}
+
+impl PlateAsk {
+    /// 「2026-11-01 〜 2026-11-30 ／ L-1」(画面にも書き出しにも同じ字)
+    fn note(&self) -> String {
+        let start = plate_source::date_text(self.start);
+        let end = plate_source::date_text(self.end);
+        let span = if start == end {
+            start
+        } else {
+            format!("{start} 〜 {end}")
+        };
+        format!("{span} ／ {}", self.lines.join("・"))
+    }
+}
+
+fn plate_ask(root: &Path, asked: &serde_json::Value) -> Result<PlateAsk, Box<Response>> {
+    let base = plate_base(root)
+        .map_err(|problem| Box::new(refuse(400, "板データを読めません", &problem)))?;
+    let names: Vec<String> = asked["lines"]
+        .as_array()
+        .map(|found| {
+            found
+                .iter()
+                .map(|one| one.as_str().unwrap_or("").trim().to_string())
+                .filter(|one| !one.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if names.is_empty() {
+        return Err(Box::new(refuse(
+            400,
+            "ラインが選ばれていません",
+            "読むラインを1つ以上選んでください",
+        )));
+    }
+    let real = plate_source::lines(&base);
+    let unknown: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            !real
+                .iter()
+                .any(|one| one.has_aggregate && one.name == **name)
+        })
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(Box::new(refuse(
+            400,
+            "そのラインはありません",
+            &format!("{} ── 一覧から選び直してください", unknown.join("／")),
+        )));
+    }
+    let text_of = |key: &str| asked[key].as_str().unwrap_or("").trim().to_string();
+    let (Some(start), Some(end)) = (
+        plate_source::parse_date(&text_of("start")),
+        plate_source::parse_date(&text_of("end")),
+    ) else {
+        return Err(Box::new(refuse(
+            400,
+            "期間が読めません",
+            "日付は 2026-11-01 のように指定してください",
+        )));
+    };
+    let kind = {
+        let found = text_of("kind");
+        if found.is_empty() {
+            "csv".to_string()
+        } else {
+            found
+        }
+    };
+    Ok(PlateAsk {
+        base,
+        lines: names,
+        start,
+        end,
+        kind,
+    })
+}
+
+fn plate_collect(ask: &PlateAsk) -> Result<plate_source::Collected, Box<Response>> {
+    plate_source::collect(&ask.base, &ask.lines, ask.start, ask.end, true)
+        .map_err(|problem| Box::new(refuse(400, "期間が広すぎます", &problem)))
+}
+
+/// `/api/plate/graph` ── 期間ぶんまとめて、**グラフのタイル**を返す
+async fn graph_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(problem) = not_ready(&shared, false) {
+        return problem;
+    }
+    if let Some(refusal) = pass_gate(&shared, &request) {
+        return refusal;
+    }
+    let asked = match asked_of(request).await {
+        Ok(asked) => asked,
+        Err(refusal) => return *refusal,
+    };
+    let ask = match plate_ask(&shared.root, &asked) {
+        Ok(ask) => ask,
+        Err(refusal) => return *refusal,
+    };
+    let collected = match plate_collect(&ask) {
+        Ok(found) => found,
+        Err(refusal) => return *refusal,
+    };
+    let mut board = plate_graph::build(&collected, &ask.note());
+    board["ok"] = serde_json::Value::Bool(true);
+    board["summary"] = collected.as_json();
+    json(board)
+}
+
+/// 出力先(**無ければ作ります**)。未設定なら断りを返します
+fn out_dir_of(root: &Path) -> Result<PathBuf, Box<Response>> {
+    let found = settings::load(root);
+    let text = found.get("output_dir");
+    if text.is_empty() {
+        return Err(Box::new(refuse(
+            400,
+            "出力先が決まっていません",
+            "出力先フォルダが未設定です(設定部で指定してください)",
+        )));
+    }
+    let Ok(path) = settings::resolve(root, text) else {
+        return Err(Box::new(refuse(
+            400,
+            "出力先が決まっていません",
+            "出力先フォルダの書き方が読めません",
+        )));
+    };
+    if let Err(reason) = std::fs::create_dir_all(&path) {
+        return Err(Box::new(refuse(
+            500,
+            "書けませんでした",
+            &reason.to_string(),
+        )));
+    }
+    Ok(path)
+}
+
+/// `/api/plate/export` ── まとめたものを**出力先フォルダへ**書く(CSV か Excel)
+///
+/// **ダウンロードはしません。** 出す先は設定部の「出力先フォルダ」です。
+async fn export_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(problem) = not_ready(&shared, false) {
+        return problem;
+    }
+    if let Some(refusal) = pass_gate(&shared, &request) {
+        return refusal;
+    }
+    let asked = match asked_of(request).await {
+        Ok(asked) => asked,
+        Err(refusal) => return *refusal,
+    };
+    let ask = match plate_ask(&shared.root, &asked) {
+        Ok(ask) => ask,
+        Err(refusal) => return *refusal,
+    };
+    if ask.kind != "csv" && ask.kind != "xlsx" {
+        return refuse(400, "その形では出せません", &ask.kind);
+    }
+    let out_dir = match out_dir_of(&shared.root) {
+        Ok(path) => path,
+        Err(refusal) => return *refusal,
+    };
+    let collected = match plate_collect(&ask) {
+        Ok(found) => found,
+        Err(refusal) => return *refusal,
+    };
+    if collected.empty() {
+        return json(serde_json::json!({
+            "ok": false,
+            "message": "その期間に読める集計がありませんでした",
+            "summary": collected.as_json(),
+        }));
+    }
+    match plate_out::write(
+        &collected,
+        &out_dir,
+        &ask.kind,
+        &plate_source::date_text(ask.start),
+        &plate_source::date_text(ask.end),
+    ) {
+        Ok(written) => {
+            let name = written
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            crate::log::info(format!("板集計を書きました: {name}"));
+            json(serde_json::json!({
+                "ok": true,
+                "written": plate_out::written_json(&written, &collected),
+                "summary": collected.as_json(),
+                "message": format!("{name} を書きました"),
+            }))
+        }
+        Err(reason) => {
+            crate::log::warn(format!("板集計を書けませんでした: {reason}"));
+            refuse(500, "書けませんでした", &reason.to_string())
+        }
+    }
 }
 
 /// 探す指定。ラインは**「全ライン」(`*`)も受けます** ── 期間とロット№だけ

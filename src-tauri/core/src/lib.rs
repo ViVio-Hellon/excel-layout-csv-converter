@@ -28,12 +28,15 @@ pub mod html;
 pub mod log;
 pub mod pages;
 pub mod place;
+pub mod plate_graph;
 pub mod plate_lot;
+pub mod plate_out;
 pub mod plate_paper;
 pub mod plate_source;
 pub mod report_db;
 pub mod router;
 pub mod settings;
+pub mod xlsx;
 
 pub use bridge::{Bridge, Phase};
 pub use router::{bind, call, router, serve, serve_on};

@@ -239,6 +239,109 @@ class PlateEquivalenceTests(WebCase):
                          '  "SS400", 40.0, 40.0, 2.4, 85.0, "用途B", "得意先B")')
             conn.commit()
 
+    def _graph_fixtures(self) -> None:
+        """集計CSVと停止内訳CSVを、2ライン・3日ぶん置きます。"""
+        import csv as csv_mod
+
+        head = ["日付", "ライン", "直", "合計枚数", "合計重量(t)",
+                "作業時間合計(分)", "稼働時間合計(分)", "操業時間(分)",
+                "管理ロス設備停止(分)", "段取り・突発停止(分)",
+                "ハンドリング停止(分)", "その他(分)", "停止合計(分)",
+                "稼働率(%)", "生産性(t/h)"]
+        stop_head = ["日付", "ライン", "直", "区分", "分類", "記号", "内訳",
+                     "回数", "停止時間(分)"]
+        days = [("2026.11", "1", "2026-11-01"), ("2026.11", "19", "2026-11-19"),
+                ("2026.12", "3", "2026-12-03")]
+        for line, factor in (("L-1", 1.0), ("L_2_A", 0.5)):
+            for month, day, stamp in days:
+                folder = self.base / line / "集計" / month / day
+                folder.mkdir(parents=True, exist_ok=True)
+                with (folder / f"集計_{stamp}_{line}.csv").open(
+                        "w", encoding="utf-8-sig", newline="") as handle:
+                    writer = csv_mod.writer(handle)
+                    writer.writerow(head)
+                    for n, shift in enumerate(("1直", "2直", "3直"), start=1):
+                        writer.writerow([
+                            stamp, line, shift, int(120 * n * factor),
+                            round(2.345 * n * factor, 2), 480, 420, 1440,
+                            30 * n, 15, 5, 7, 57 + 30 * n,
+                            round(88.5 - n, 1), round(3.21 * factor, 2)])
+                with (folder / f"停止内訳_{stamp}_{line}.csv").open(
+                        "w", encoding="utf-8-sig", newline="") as handle:
+                    writer = csv_mod.writer(handle)
+                    writer.writerow(stop_head)
+                    for shift in ("1直", "2直"):
+                        writer.writerow([stamp, line, shift, "直の合計",
+                                         "管理ロス設備停止", "A", "朝礼", 2, 30])
+                        writer.writerow([stamp, line, shift, "直の合計",
+                                         "段取り・突発停止", "B", "刃替え", 1, 15])
+                        writer.writerow([stamp, line, shift, "1件ずつ",
+                                         "管理ロス設備停止", "A", "朝礼", 1, 15])
+
+    def test_グラフのタイルが同じ(self) -> None:
+        """**何を出すか・丸め・並び・色の意味**まで、1項目ずつくらべます。"""
+        self._graph_fixtures()
+        screen = self.claim()
+        self.settings(screen, plate_dir=str(self.base))
+        for lines in (["L-1"], ["L-1", "L_2_A"]):
+            ask = {"lines": lines, "start": "2026-11-01", "end": "2026-12-31"}
+            status, mine = self.request("POST", "/api/plate/graph", ask,
+                                        screen_id=screen)
+            self.assertEqual(status, 200, mine)
+            note = mine["note"]
+            theirs = self._rust("グラフ", str(self.base), "／".join(lines),
+                                "2026-11-01", "2026-12-31", note)
+            self.assertEqual(mine["summary"], theirs["summary"], f"{lines} の summary")
+            self.assertEqual(len(mine["tiles"]), len(theirs["tiles"]))
+            for a, b in zip(mine["tiles"], theirs["tiles"]):
+                self.assertEqual(a, b, f"{lines} の {a['key']}")
+
+    def test_CSVで出すと1バイトも違わない(self) -> None:
+        self._graph_fixtures()
+        mine_dir, theirs_dir = self.tmp / "py_csv", self.tmp / "rs_csv"
+        self._write_both("csv", mine_dir, theirs_dir)
+        report = self._compare(mine_dir, theirs_dir)
+        self.assertTrue(report.ok, report.text())
+
+    def test_Excelの中身が同じ(self) -> None:
+        """**zip の中の XML を1本ずつ**くらべます(zip 自体は時刻が入るので)。"""
+        import zipfile
+
+        self._graph_fixtures()
+        mine_dir, theirs_dir = self.tmp / "py_xlsx", self.tmp / "rs_xlsx"
+        self._write_both("xlsx", mine_dir, theirs_dir)
+        mine = next(mine_dir.glob("*.xlsx"))
+        theirs = next(theirs_dir.glob("*.xlsx"))
+        self.assertEqual(mine.name, theirs.name, "ファイル名")
+        with zipfile.ZipFile(mine) as a, zipfile.ZipFile(theirs) as b:
+            self.assertEqual(a.namelist(), b.namelist(), "中に入っているもの")
+            for name in a.namelist():
+                self.assertEqual(a.read(name).decode("utf-8"),
+                                 b.read(name).decode("utf-8"), name)
+
+    def _write_both(self, kind: str, mine_dir, theirs_dir) -> None:
+        from datetime import date
+
+        from converter import plate_out, plate_source
+
+        collected = plate_source.collect(self.base, ["L-1", "L_2_A"],
+                                         date(2026, 11, 1), date(2026, 12, 31))
+        mine_dir.mkdir(parents=True, exist_ok=True)
+        plate_out.write(collected, mine_dir, kind=kind,
+                        start="2026-11-01", end="2026-12-31")
+        self._rust("書き出し", str(self.base), "L-1／L_2_A",
+                   "2026-11-01", "2026-12-31", kind, str(theirs_dir))
+
+    def _compare(self, mine_dir, theirs_dir):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "突き合わせ", ROOT / "scripts" / "突き合わせ.py")
+        突き合わせ = importlib.util.module_from_spec(spec)
+        sys.modules["突き合わせ"] = 突き合わせ
+        spec.loader.exec_module(突き合わせ)
+        return 突き合わせ.compare(mine_dir, theirs_dir)
+
     def test_紙探しはpython版と同じ答え(self) -> None:
         from datetime import date
 

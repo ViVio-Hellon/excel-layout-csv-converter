@@ -9,7 +9,7 @@
 # ここは窓を知りません。窓は `../src/main.rs`。
 [package]
 name = "xlcsv-core"
-version = "1.22.0"
+version = "1.23.0"
 edition = "2021"
 publish = false
 
@@ -27,6 +27,7 @@ jiff = "0.2.40"
 rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 csv = "1.4.0"
 unicode-normalization = "0.1.26"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time"] }

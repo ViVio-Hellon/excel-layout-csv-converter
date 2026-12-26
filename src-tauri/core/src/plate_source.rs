@@ -310,6 +310,268 @@ pub fn read_csv(path: &Path) -> (Vec<Row>, Vec<String>, String) {
     (rows, header, String::new())
 }
 
+/// 集計CSVの列(出すときの並び。知らない列は見つけた順で後ろへ)
+pub const AGGREGATE_COLUMNS: [&str; 15] = [
+    "日付",
+    "ライン",
+    "直",
+    "合計枚数",
+    "合計重量(t)",
+    "作業時間合計(分)",
+    "稼働時間合計(分)",
+    "操業時間(分)",
+    "管理ロス設備停止(分)",
+    "段取り・突発停止(分)",
+    "ハンドリング停止(分)",
+    "その他(分)",
+    "停止合計(分)",
+    "稼働率(%)",
+    "生産性(t/h)",
+];
+
+/// 停止内訳CSVの列(同じ考え方)
+pub const STOP_COLUMNS: [&str; 15] = [
+    "日付",
+    "ライン",
+    "直",
+    "区分",
+    "分類",
+    "記号",
+    "内訳",
+    "ページ",
+    "行",
+    "LOTNO",
+    "停止の位置",
+    "回数",
+    "停止時間(分)",
+    "その直の停止に占める割合(%)",
+    "休憩の時刻",
+];
+
+/// これが無ければ集計CSVとみなしません(**別のCSVを読み込まないため**)
+pub const AGGREGATE_REQUIRED: [&str; 3] = ["日付", "ライン", "直"];
+
+/// 集計CSVの頭
+pub const PREFIX_AGGREGATE: &str = "集計_";
+
+/// 停止内訳CSVの頭
+pub const PREFIX_STOP: &str = "停止内訳_";
+
+/// まとめた結果。**何を読んで、何を読めなかったかまで持ちます。**
+#[derive(Debug, Default, Clone)]
+pub struct Collected {
+    /// 集計CSVの行(期間ぶん縦に連結。日付 → ライン → 直 の順)
+    pub rows: Vec<Row>,
+    /// 出すときの列の並び(既知の列 → 見つかった知らない列)
+    pub columns: Vec<String>,
+    /// 停止内訳の行(グラフの材料)
+    pub stops: Vec<Row>,
+    pub stop_columns: Vec<String>,
+    /// 読めた日(日付の字)と、読んだライン
+    pub dates: Vec<String>,
+    pub lines: Vec<String>,
+    /// 読めなかったもの(ライン・日付・理由)。**画面に出します**
+    pub skipped: Vec<(String, String, String)>,
+    pub files: usize,
+}
+
+impl Collected {
+    pub fn empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn as_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "rows": self.rows.len(),
+            "stops": self.stops.len(),
+            "dates": self.dates,
+            "lines": self.lines,
+            "files": self.files,
+            "skipped": self.skipped.iter().map(|(line, date, reason)| serde_json::json!({
+                "line": line, "date": date, "reason": reason,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// 既知の列を決めた並びで、知らない列は**見つけた順で後ろへ**
+fn order_columns(known: &[&str], seen: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = known
+        .iter()
+        .filter(|name| seen.iter().any(|one| one == *name))
+        .map(|name| name.to_string())
+        .collect();
+    out.extend(
+        seen.iter()
+            .filter(|name| !known.contains(&name.as_str()))
+            .cloned(),
+    );
+    out
+}
+
+/// 期間とラインを決めて、集計CSVを1つにまとめる。
+///
+/// **読む順は日付 → ライン**です。`start` > `end` でも受けます(入れ替えます)
+/// ── 打ち間違いで「0件でした」とだけ出るより、意図どおりに動くほうが親切です。
+pub fn collect(
+    base: &Path,
+    chosen: &[String],
+    start: Date,
+    end: Date,
+    with_stops: bool,
+) -> Result<Collected, String> {
+    let (start, end) = if start > end {
+        (end, start)
+    } else {
+        (start, end)
+    };
+    let mut result = Collected::default();
+    let mut seen_cols: Vec<String> = Vec::new();
+    let mut seen_stop_cols: Vec<String> = Vec::new();
+    let mut dates: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for line in chosen {
+        let picked: Vec<(Date, PathBuf)> = days(base, line)
+            .into_iter()
+            .filter(|(day, _)| *day >= start && *day <= end)
+            .collect();
+        if picked.is_empty() {
+            result.skipped.push((
+                line.clone(),
+                String::new(),
+                "その期間の日フォルダがありません".into(),
+            ));
+            continue;
+        }
+        if picked.len() > MAX_DAYS {
+            return Err(format!(
+                "{line}: 期間が広すぎます({} 日。一度に {MAX_DAYS} 日までです)",
+                picked.len()
+            ));
+        }
+        result.lines.push(line.clone());
+        for (day, folder) in picked {
+            let stamp = date_text(day);
+            let Some(path) = find_csv(&folder, PREFIX_AGGREGATE) else {
+                result
+                    .skipped
+                    .push((line.clone(), stamp.clone(), "集計CSVがありません".into()));
+                continue;
+            };
+            let (rows, header, problem) = read_csv(&path);
+            result.files += 1;
+            if !problem.is_empty() {
+                result
+                    .skipped
+                    .push((line.clone(), stamp.clone(), format!("集計CSVが{problem}")));
+                continue;
+            }
+            if !AGGREGATE_REQUIRED
+                .iter()
+                .all(|name| header.iter().any(|one| one == name))
+            {
+                result.skipped.push((
+                    line.clone(),
+                    stamp.clone(),
+                    format!(
+                        "集計CSVの見出しが違います({} がありません)",
+                        AGGREGATE_REQUIRED.join("・")
+                    ),
+                ));
+                continue;
+            }
+            for name in &header {
+                if !seen_cols.contains(name) {
+                    seen_cols.push(name.clone());
+                }
+            }
+            let mut kept = 0;
+            for mut row in rows {
+                // **フォルダの日付を信じます。** 行の日付が空でも、
+                // どの日のものかはフォルダで決まっています
+                if row.get("日付").map(String::is_empty).unwrap_or(true) {
+                    row.insert("日付".into(), stamp.clone());
+                }
+                if row.get("ライン").map(String::is_empty).unwrap_or(true) {
+                    row.insert("ライン".into(), line.clone());
+                }
+                result.rows.push(row);
+                kept += 1;
+            }
+            if kept > 0 {
+                dates.insert(stamp.clone());
+            } else {
+                result.skipped.push((
+                    line.clone(),
+                    stamp.clone(),
+                    "集計CSVに行がありません".into(),
+                ));
+            }
+
+            if !with_stops {
+                continue;
+            }
+            let Some(stop_path) = find_csv(&folder, PREFIX_STOP) else {
+                continue; // 停止が無い日もあります(止めていない)
+            };
+            let (stop_rows, stop_header, stop_problem) = read_csv(&stop_path);
+            result.files += 1;
+            if !stop_problem.is_empty() {
+                result.skipped.push((
+                    line.clone(),
+                    stamp.clone(),
+                    format!("停止内訳CSVが{stop_problem}"),
+                ));
+                continue;
+            }
+            for name in &stop_header {
+                if !seen_stop_cols.contains(name) {
+                    seen_stop_cols.push(name.clone());
+                }
+            }
+            for mut row in stop_rows {
+                if row.get("日付").map(String::is_empty).unwrap_or(true) {
+                    row.insert("日付".into(), stamp.clone());
+                }
+                if row.get("ライン").map(String::is_empty).unwrap_or(true) {
+                    row.insert("ライン".into(), line.clone());
+                }
+                result.stops.push(row);
+            }
+        }
+    }
+
+    let key = |row: &Row| {
+        (
+            sort_key(row.get("日付").map(String::as_str).unwrap_or("")),
+            row.get("ライン").cloned().unwrap_or_default(),
+            row.get("直").cloned().unwrap_or_default(),
+        )
+    };
+    result.rows.sort_by_key(&key);
+    result.stops.sort_by_key(&key);
+    result.columns = order_columns(&AGGREGATE_COLUMNS, &seen_cols);
+    result.stop_columns = order_columns(&STOP_COLUMNS, &seen_stop_cols);
+    let mut found: Vec<String> = dates.into_iter().collect();
+    found.sort_by_key(|text| sort_key(text));
+    result.dates = found;
+    crate::log::info(format!(
+        "板集計: ライン={} 期間={}〜{} 日数={} 行={} 停止={} 読めず={}",
+        if chosen.is_empty() {
+            "(なし)".into()
+        } else {
+            chosen.join("／")
+        },
+        date_text(start),
+        date_text(end),
+        result.dates.len(),
+        result.rows.len(),
+        result.stops.len(),
+        result.skipped.len()
+    ));
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

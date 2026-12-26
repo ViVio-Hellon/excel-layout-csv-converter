@@ -7,12 +7,14 @@
 //! cargo run -p xlcsv-core --bin plate-dump -- 一覧 <参照パス> [共有DB]
 //! cargo run -p xlcsv-core --bin plate-dump -- 紙   <参照パス> <ライン> <日付> <直> <頁>
 //! cargo run -p xlcsv-core --bin plate-dump -- 紙読み <紙の道>
+//! cargo run -p xlcsv-core --bin plate-dump -- グラフ <参照パス> <ライン…> <開始> <終了> <覚え書き>
+//! cargo run -p xlcsv-core --bin plate-dump -- 書き出し <参照パス> <ライン…> <開始> <終了> csv|xlsx <出力先>
 //! cargo run -p xlcsv-core --bin plate-dump -- ロット <参照パス> <ライン|*> <開始> <終了> <ロット> [共有DB]
 //! ```
 
 use std::path::{Path, PathBuf};
 
-use xlcsv_core::{plate_lot, plate_paper, plate_source, report_db};
+use xlcsv_core::{plate_graph, plate_lot, plate_out, plate_paper, plate_source, report_db};
 
 /// `/api/plate` が返すものと同じ形(`ok` `base` `problem` は呼ぶ側で足します)
 fn 一覧(base: &Path, db: Option<PathBuf>) -> serde_json::Value {
@@ -86,6 +88,32 @@ fn main() {
                 Ok(found) => found.as_json(),
                 Err(bad) => serde_json::json!({"bad": bad.message, "field": bad.field}),
             }
+        }
+        Some("グラフ") => {
+            let lines: Vec<String> = args[2].split('／').map(str::to_string).collect();
+            let start = plate_source::parse_date(&args[3]).expect("開始日を読めません");
+            let end = plate_source::parse_date(&args[4]).expect("終了日を読めません");
+            let collected = plate_source::collect(Path::new(&args[1]), &lines, start, end, true)
+                .expect("まとめられません");
+            let mut board = plate_graph::build(&collected, &args[5]);
+            board["summary"] = collected.as_json();
+            board
+        }
+        Some("書き出し") => {
+            let lines: Vec<String> = args[2].split('／').map(str::to_string).collect();
+            let start = plate_source::parse_date(&args[3]).expect("開始日を読めません");
+            let end = plate_source::parse_date(&args[4]).expect("終了日を読めません");
+            let collected = plate_source::collect(Path::new(&args[1]), &lines, start, end, true)
+                .expect("まとめられません");
+            let written = plate_out::write(
+                &collected,
+                Path::new(&args[6]),
+                &args[5],
+                &plate_source::date_text(start),
+                &plate_source::date_text(end),
+            )
+            .expect("書けません");
+            plate_out::written_json(&written, &collected)
         }
         Some("ロット番号") => serde_json::json!({"tidy": plate_lot::tidy_lot(&args[1])}),
         Some("ロットCSV") => {
