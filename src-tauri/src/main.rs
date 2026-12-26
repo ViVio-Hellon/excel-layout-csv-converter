@@ -392,7 +392,7 @@ mod tests {
         )
         .unwrap();
         std::env::remove_var("XLCSV_LOCAL_DIR");
-        assert!(log_hint(&dir).contains("変換器テスト"));
+        assert!(place::log_hint(&dir).contains("変換器テスト"));
 
         // `XLCSV_ROOT` は bridge.py が居るときだけ効く
         std::env::set_var("XLCSV_ROOT", &dir);
