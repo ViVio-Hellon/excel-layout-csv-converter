@@ -163,6 +163,15 @@ jobs:
         run: |
           cargo fmt -p xlcsv-core -- --check
           cargo clippy -p xlcsv-core --all-targets -- -D warnings
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # **Python 版と Rust 版が同じものを出すか。** 移した口はここで毎回
+      # 突き合わせます(Rust が要るので、この仕事でだけ走ります)
+      - name: 突き合わせ(Python版 と Rust版)
+        env:
+          XLCSV_EQUIV: "1"
+        run: python -m unittest tests.test_flash_equivalence -v
 
   tests:
     name: Python の試験(業務のところ)

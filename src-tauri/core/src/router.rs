@@ -16,7 +16,7 @@ use axum::Router;
 use tower::ServiceExt;
 
 use crate::bridge::{self, Bridge, Phase};
-use crate::{assets, pages, place};
+use crate::{assets, flash, pages, place, settings};
 
 /// 画面(`/`)を待つ上限。これを過ぎたら「起動しています」を出して、
 /// 画面側に読み直してもらいます
@@ -35,6 +35,8 @@ pub struct Shared {
 pub fn router(shared: Shared) -> Router {
     Router::new()
         .route("/static/{*path}", get(static_file))
+        // ここから下は **Rust が答える口**(第1段)。残りは Python へ中継します
+        .route("/api/flash", get(flash_route))
         .fallback(proxy)
         .with_state(shared)
 }
@@ -46,6 +48,15 @@ fn plain(status: u16, kind: &str, body: Vec<u8>) -> Response {
         .header("Cache-Control", "no-store")
         .body(Body::from(body))
         .expect("応答を組み立てられません")
+}
+
+/// Python 側(`converter/wire.py` の `json_response`)と同じ形で返します
+fn json(payload: serde_json::Value) -> Response {
+    plain(
+        200,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&payload).expect("応答を組み立てられません"),
+    )
 }
 
 fn html(status: u16, body: String) -> Response {
@@ -60,6 +71,109 @@ fn refuse(status: u16, reason: &str, detail: &str) -> Response {
         "application/json; charset=utf-8",
         serde_json::to_vec(&body).expect("断りを組み立てられません"),
     )
+}
+
+/// 画面から来た見出し(`Host` は入れ直します ── Python 側が見ます)
+fn headers_of(request: &Request) -> Vec<(String, String)> {
+    let host = request.uri().host().unwrap_or("app.localhost").to_string();
+    let mut headers: Vec<(String, String)> = request
+        .headers()
+        .iter()
+        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
+        .collect();
+    headers.push(("Host".into(), host));
+    headers
+}
+
+/// 本体(Python)の支度ができているか。できていなければ**断りを返します**
+fn not_ready(shared: &Shared, wants_page: bool) -> Option<Response> {
+    let bridge = shared.bridge.as_ref();
+    if bridge.phase() == Phase::Starting {
+        let limit = if wants_page { PAGE_WAIT } else { CALL_WAIT };
+        if !bridge.wait_started(limit) && bridge.phase() == Phase::Starting {
+            return Some(html(200, pages::starting()));
+        }
+    }
+    if bridge.phase() != Phase::Started {
+        return Some(if wants_page {
+            html(503, failure_page(shared))
+        } else {
+            refuse(
+                503,
+                "本体が動いていません",
+                "このツールを開き直してください",
+            )
+        });
+    }
+    None
+}
+
+/// 守り(合言葉・画面の錠・心拍)は **Python 側ただ1つ**です。
+///
+/// Rust が答える口も、答える前にここを通します ── 2か所に書くと、片方だけ
+/// 直したときに片方が緩みます。通らなければ、**向こうの断りをそのまま**
+/// 画面へ返します(言い回しも状態も変わりません)。
+fn pass_gate(shared: &Shared, request: &Request) -> Option<Response> {
+    let bridge = shared.bridge.as_ref();
+    let path = request.uri().path().to_string();
+    match bridge.call("GET", "/api/gate", "", headers_of(request), b"") {
+        Ok(reply) if reply.status == 200 => None,
+        Ok(reply) => {
+            let mut builder = Response::builder().status(reply.status);
+            for (k, v) in &reply.headers {
+                if k.eq_ignore_ascii_case("content-length")
+                    || k.eq_ignore_ascii_case("transfer-encoding")
+                {
+                    continue;
+                }
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+            Some(
+                builder
+                    .body(Body::from(reply.body))
+                    .unwrap_or_else(|_| refuse(500, "応答を組み立てられません", "")),
+            )
+        }
+        Err(reason) => {
+            crate::log::warn(format!("{path} の守りを確かめられません: {reason}"));
+            Some(refuse(503, "本体が答えません", &reason))
+        }
+    }
+}
+
+/// `/api/flash` ── ライン速報(**Rust が答えます**。読むだけ)
+async fn flash_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(problem) = not_ready(&shared, false) {
+        return problem;
+    }
+    if let Some(refusal) = pass_gate(&shared, &request) {
+        return refusal;
+    }
+    let found = settings::load(&shared.root);
+    let where_ = found.get("flash_dir");
+    if where_.is_empty() {
+        return json(serde_json::json!({
+            "ok": false, "dir": "", "lines": [],
+            "problem": "ライン速報の置き場所が未設定です(設定タブで指定してください)"
+        }));
+    }
+    let base = match settings::resolve(&shared.root, where_) {
+        Ok(base) => base,
+        Err(reason) => {
+            return json(serde_json::json!({
+                "ok": false, "dir": where_, "lines": [], "problem": reason
+            }))
+        }
+    };
+    let (lines, problem) = flash::read(&base, &jiff::Zoned::now());
+    json(serde_json::json!({
+        "ok": problem.is_empty(),
+        "dir": base.display().to_string(),
+        "problem": problem,
+        "stale_minutes": flash::STALE_MINUTES,
+        "lines": lines.iter().map(|one| one.as_json()).collect::<Vec<_>>(),
+    }))
 }
 
 /// `/static/…` ── **exe の中から**出します

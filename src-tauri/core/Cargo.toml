@@ -9,7 +9,7 @@
 # ここは窓を知りません。窓は `../src/main.rs`。
 [package]
 name = "xlcsv-core"
-version = "1.19.0"
+version = "1.20.0"
 edition = "2021"
 publish = false
 

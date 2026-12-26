@@ -176,6 +176,25 @@ def shutdown(request: Request) -> Response:
     return json_response({"ok": True})
 
 
+@bp.get("/api/gate")
+def gate(request: Request) -> Response:
+    r"""門番だけ通す口 ── **Rust 移行の途中だけ**のもの
+
+    口を1つずつ Rust へ移していますが、**守り(合言葉・画面の錠・心拍)は
+    1か所に置いておきます** ── 2か所に書くと、片方だけ直したときに
+    片方が緩みます。Rust 側が答える口は、答える前にここを通します。
+
+        Rust の口 ──▶ /api/gate ──▶ app._check(合言葉・画面・心拍)
+                   ◀── 200 なら通ってよい / それ以外はその断りをそのまま返す
+
+    **ここへ届いた時点で守りは通っています**(`app.dispatch` が先に見ます)。
+    心拍もそこで打たれるので、Rust が答える口でも画面は生きたままです。
+    守りごと Rust へ移す段(第1段の終わり)で、この口は消します。
+    """
+    del request
+    return json_response({"ok": True})
+
+
 @bp.get("/api/diagnostics")
 def diagnostics(request: Request) -> Response:
     """調べるときの1枚(基盤仕様書 2.6)。"""

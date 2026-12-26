@@ -112,11 +112,14 @@ mod tests {
 
         let path = dir.join("logs").join("ExcelCsvConverter_shell.log");
         let text = std::fs::read_to_string(&path).unwrap();
-        let first = text.lines().next().unwrap();
         // 2026-12-26 09:00:00 INFO    shell: 起きました
-        assert!(first.ends_with("INFO    shell: 起きました"), "{first}");
+        // (ほかの試験も同じ書き先に書くので、自分の行を探します)
+        let mine = text
+            .lines()
+            .find(|line| line.ends_with("INFO    shell: 起きました"))
+            .unwrap_or_else(|| panic!("自分の行がありません:\n{text}"));
         assert!(text.contains("WARNING shell: うまくいきませんでした"));
-        assert_eq!(&first[4..5], "-", "日付から始めます: {first}");
+        assert_eq!(&mine[4..5], "-", "日付から始めます: {mine}");
 
         std::env::remove_var("XLCSV_LOCAL_DIR");
         *sink().lock().unwrap() = None;

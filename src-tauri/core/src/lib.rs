@@ -23,10 +23,12 @@
 pub mod assets;
 pub mod bridge;
 pub mod browser;
+pub mod flash;
 pub mod log;
 pub mod pages;
 pub mod place;
 pub mod router;
+pub mod settings;
 
 pub use bridge::{Bridge, Phase};
 pub use router::{bind, call, router, serve, serve_on};

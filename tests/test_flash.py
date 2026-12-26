@@ -167,3 +167,39 @@ class RouteTests(WebCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GateTests(WebCase):
+    r"""移行中の門番(`/api/gate`)── **守りは1か所**のまま
+
+    口を1つずつ Rust へ移していますが、合言葉・画面の錠・心拍は Python 側
+    ただ1つに置いています。Rust が答える口は、答える前にここを通します。
+    """
+
+    def test_画面を持っていれば通る(self) -> None:
+        screen = self.claim()
+        status, data = self.request("GET", "/api/gate", screen_id=screen)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+
+    def test_画面を持っていなければ断る(self) -> None:
+        """**Rust 側はこの断りをそのまま画面へ返します**(言い回しも同じ)。"""
+        status, data = self.request("GET", "/api/gate")
+        self.assertEqual(status, 409)
+        self.assertTrue(data.get("screen_lost"))
+
+    def test_合言葉が違えば断る(self) -> None:
+        status, data = self.request("GET", "/api/gate", token="ちがいます")
+        self.assertEqual(status, 401)
+        self.assertFalse(data["ok"])
+
+    def test_通ると心拍になる(self) -> None:
+        """門番を通った操作は**生存確認を兼ねます**(画面が締め出されません)。"""
+        from converter import screen_lock
+
+        screen = self.claim()
+        screen_lock.LOCK.beat(screen)
+        self.request("GET", "/api/gate", screen_id=screen)
+        # 門番を通ったあとも、同じ画面がそのまま使えます
+        status, _ = self.request("GET", "/api/gate", screen_id=screen)
+        self.assertEqual(status, 200)
