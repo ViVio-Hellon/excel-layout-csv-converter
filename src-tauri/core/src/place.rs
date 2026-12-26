@@ -51,8 +51,13 @@ pub fn log_hint(root: &Path) -> String {
 /// 窓(デスクトップ版)もブラウザ版(`--browser`)も**同じ錠**を使います ──
 /// 2つの画面が同じ出力先へ書きに行かないようにするためです。
 pub fn take_instance_lock(root: &Path) -> Option<std::fs::File> {
-    let dir = local_root(root).join("runtime");
-    let _ = std::fs::create_dir_all(&dir);
+    take_instance_lock_at(&local_root(root).join("runtime"))
+}
+
+/// 錠そのもの(置き場所を名指しして取ります)。試験はこちらを呼びます ──
+/// 環境変数で置き場所を変えると、**並んで走るほかの試験と取り合い**になります
+pub fn take_instance_lock_at(dir: &Path) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(dir);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -74,14 +79,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xlcsv_lock_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("XLCSV_LOCAL_DIR", &dir);
 
-        let first = take_instance_lock(&dir);
+        let first = take_instance_lock_at(&dir);
         assert!(first.is_some());
-        assert!(take_instance_lock(&dir).is_none(), "2つ目は取れない");
+        assert!(take_instance_lock_at(&dir).is_none(), "2つ目は取れない");
         drop(first);
-        assert!(take_instance_lock(&dir).is_some(), "1つ目が終われば取れる");
-
-        std::env::remove_var("XLCSV_LOCAL_DIR");
+        assert!(
+            take_instance_lock_at(&dir).is_some(),
+            "1つ目が終われば取れる"
+        );
     }
 }

@@ -44,11 +44,16 @@ fn tool_name(root: &Path) -> String {
 
 /// 書き先を決めます。**書けない場所でも落ちません**(黙って記録しないだけ)。
 pub fn start(root: &Path) {
-    let dir = place::local_root(root).join("logs");
-    if std::fs::create_dir_all(&dir).is_err() {
+    start_at(&place::local_root(root).join("logs"), &tool_name(root));
+}
+
+/// 書き先を名指しして決めます(試験はこちら ── 環境変数を触ると、
+/// 並んで走るほかの試験と取り合いになります)
+pub fn start_at(dir: &Path, tool: &str) {
+    if std::fs::create_dir_all(dir).is_err() {
         return;
     }
-    let path = dir.join(format!("{}_shell.log", tool_name(root)));
+    let path = dir.join(format!("{tool}_shell.log"));
     if let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) {
         *sink().lock().expect("記録を開けません") = Some(Sink { path, file });
     }
@@ -103,10 +108,9 @@ mod tests {
     fn 記録は置き場所に同じ書き方で残る() {
         let dir = std::env::temp_dir().join(format!("xlcsv_log_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("XLCSV_LOCAL_DIR", &dir);
+        std::fs::create_dir_all(dir.join("logs")).unwrap();
 
-        start(&dir);
+        start_at(&dir.join("logs"), "ExcelCsvConverter");
         info("起きました");
         warn("うまくいきませんでした");
 
@@ -120,8 +124,6 @@ mod tests {
             .unwrap_or_else(|| panic!("自分の行がありません:\n{text}"));
         assert!(text.contains("WARNING shell: うまくいきませんでした"));
         assert_eq!(&mine[4..5], "-", "日付から始めます: {mine}");
-
-        std::env::remove_var("XLCSV_LOCAL_DIR");
         *sink().lock().unwrap() = None;
     }
 }
