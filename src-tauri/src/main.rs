@@ -248,6 +248,14 @@ fn main() {
         root.display()
     ));
 
+    // **窓を出さずに済む仕事**(変換・出力の比べ)。実物のブックで
+    // 「いまの版」と「新しい版」をくらべるために足しました
+    // (`docs/実物のブックで比べる.md`)
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = xlcsv_core::cli::run(&root, &args) {
+        std::process::exit(code);
+    }
+
     // `--browser` は窓を出しません(ブラウザで開きます)
     if std::env::args().skip(1).any(|arg| arg == "--browser") {
         xlcsv_core::browser::run(root);

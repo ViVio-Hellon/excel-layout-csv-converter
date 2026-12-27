@@ -10,7 +10,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use crate::xlsx_read::{self, NotXlsx, Sheet};
+use nippou_core::xlsx::{NotXlsx, Sheet};
+
+use crate::xlsx_read;
 
 /// 拾い始める行。上は見出し(1〜7行目)
 pub const FIRST_ROW: u32 = 8;
@@ -127,8 +129,16 @@ pub fn coil_lines(root: &Path) -> Vec<String> {
 }
 
 /// そのラインはコイルか。**空(ラインが分からない)はコイルあつかい**
+///
+/// 設定(`config/app.json` の `lines.coil`)は前の名前(`LS`)で書かれていて、
+/// 共通部品が返すのは日報の正規の呼び名(`機側`)です。**同じラインを別物に
+/// しない**よう、どちらも同じ当て方(`line_name`)を通してから比べます。
 pub fn is_coil(line: &str, coil: &[String]) -> bool {
-    line.is_empty() || coil.iter().any(|one| one == line)
+    if line.is_empty() {
+        return true;
+    }
+    let mine = line_name(line);
+    coil.iter().any(|one| one == line || line_name(one) == mine)
 }
 
 /// その並びの列(コイル 22 / 板 21。先頭19項目は同じ位置)
@@ -153,49 +163,31 @@ pub fn headers_for(line: &str, coil: &[String]) -> Vec<String> {
     out
 }
 
-/// ライン名を突き合わせる形に(全角・大文字・区切り記号を落とす)
-fn normalize_line(text: &str) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    text.nfkc()
-        .flat_map(|ch| ch.to_uppercase())
-        .filter(|ch| !matches!(ch, '-' | '_' | ' ' | '　' | '．' | '.'))
-        .collect::<String>()
-        .trim()
-        .to_string()
-}
-
-/// ツールのライン名(`nippou.constants.LINE_NAMES` の写し)
-const LINE_NAMES: [&str; 9] = [
-    "L1", "LVC", "HVC", "TOT", "BALA", "AIM", "LS", "NS1", "MARU",
-];
-
-/// 呼び名の当て方(`nippou.services.targets.MASTER_ALIASES` の写し)
-const MASTER_ALIASES: [(&str, &str); 5] = [
-    ("機側", "LS"),
-    ("ﾄｯﾄ", "TOT"),
-    ("トット", "TOT"),
-    ("ﾊﾞﾗﾝｻｰ", "BALA"),
-    ("バランサー", "BALA"),
-];
-
-/// 現場の呼び名 → ツールのライン名(`機側` → `LS`)。**当たらなければそのまま**
+/// 現場の呼び名 → 日報のライン名(`機側` → `機側`、`LS` → `機側`)。
+///
+/// **当て方は共通部品(`nippou_core::lines`)です** ── 日報とこのツールで
+/// 別々に持つと、同じシートが別のラインに入ります。当たらなければそのまま。
 pub fn line_name(text: &str) -> String {
     let folded = text.trim();
     if folded.is_empty() {
         return String::new();
     }
-    let key = normalize_line(folded);
-    for (alias, name) in MASTER_ALIASES {
-        if normalize_line(alias) == key {
-            return name.to_string();
-        }
+    nippou_core::lines::guess(folded)
+        .map(str::to_string)
+        .unwrap_or_else(|| folded.to_string())
+}
+
+/// `機側データ集計_LS_2026.08.23` → `LS`。読めなければ空。
+///
+/// 前に出した集計CSVには**ラインの列がありません**(VBAの23列のまま)。
+/// 名前に入れてあるので、積み増すときはそこから拾います。
+pub fn line_of_name(stem: &str) -> String {
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() >= 3 && parts[0] == FILE_HEAD {
+        parts[1].to_string()
+    } else {
+        String::new()
     }
-    for name in LINE_NAMES {
-        if normalize_line(name) == key {
-            return name.to_string();
-        }
-    }
-    folded.to_string()
 }
 
 /// 日付。**シート名の「_」より前**(VBA: `Split(ws.Name, "_")(0)`)
@@ -211,10 +203,13 @@ pub fn sheet_line(sheet_name: &str) -> String {
     }
 }
 
-type Rows = BTreeMap<u32, BTreeMap<String, String>>;
+type Rows<'a> = BTreeMap<u32, BTreeMap<&'a str, &'a str>>;
 
-fn at(values: &BTreeMap<String, String>, column: &str) -> String {
-    values.get(column).cloned().unwrap_or_default()
+fn at(values: &BTreeMap<&str, &str>, column: &str) -> String {
+    values
+        .get(column)
+        .map(|one| one.to_string())
+        .unwrap_or_default()
 }
 
 /// この行を拾うか。**VBAの条件そのまま**
@@ -222,7 +217,7 @@ fn at(values: &BTreeMap<String, String>, column: &str) -> String {
 /// 作業の行(終了時刻が入っている)に加えて、**停止の対だけが書かれた行**も
 /// 拾います ── 「内径カット 30分」のように、作業時間の欄が空で停止だけが
 /// 書かれる行が実際にあります。
-pub fn wanted(values: &BTreeMap<String, String>) -> bool {
+pub fn wanted(values: &BTreeMap<&str, &str>) -> bool {
     !at(values, LAST_ROW_COLUMN).is_empty()
         || (!at(values, "S").is_empty() && !at(values, "T").is_empty())
         || (!at(values, "U").is_empty() && !at(values, "V").is_empty())
@@ -230,7 +225,7 @@ pub fn wanted(values: &BTreeMap<String, String>) -> bool {
 }
 
 /// 最終行。**L列に何か入っている一番下の行**(VBAの `End(xlUp)`)
-pub fn last_row_of(rows: &Rows) -> u32 {
+pub fn last_row_of(rows: &Rows<'_>) -> u32 {
     rows.iter()
         .filter(|(_, values)| !at(values, LAST_ROW_COLUMN).is_empty())
         .map(|(number, _)| *number)
@@ -314,7 +309,7 @@ pub fn why_skipped(sheet: &Sheet, any_sheet: bool) -> String {
 }
 
 /// このシートから拾える行数(VBAと同じ条件・同じ範囲)
-pub fn count_rows(rows: &Rows) -> usize {
+pub fn count_rows(rows: &Rows<'_>) -> usize {
     let last = last_row_of(rows);
     (FIRST_ROW..=last)
         .filter(|number| rows.get(number).map(wanted).unwrap_or(false))
@@ -621,6 +616,7 @@ pub struct Tally {
 /// **ラインごとに埋めます。** 上詰めもロット単位も「上の行」を見るので、
 /// 混ぜたまま埋めると板の行に機側の値が入ります。
 pub fn build_books(paths: &[PathBuf], any_sheet: bool, coil: &[String]) -> Tally {
+    // ブックだけのときの近道(中身は `build` と同じ道です)
     let mut tally = Tally {
         any_sheet,
         ..Tally::default()
@@ -648,6 +644,236 @@ pub fn build_books(paths: &[PathBuf], any_sheet: bool, coil: &[String]) -> Tally
         }
     }
     // ラインごとに埋めます(**混ぜたまま埋めません**)
+    let mut order: Vec<String> = Vec::new();
+    for line in &tally.lines {
+        if !order.contains(line) {
+            order.push(line.clone());
+        }
+    }
+    for line in order {
+        let mut picked: Vec<Vec<String>> = tally
+            .rows
+            .iter()
+            .zip(tally.lines.iter())
+            .filter(|(_, one)| **one == line)
+            .map(|(row, _)| row.clone())
+            .collect();
+        fill_all(&mut picked, &line, coil);
+        let mut at = 0;
+        for (row, one) in tally.rows.iter_mut().zip(tally.lines.iter()) {
+            if *one == line {
+                *row = picked[at].clone();
+                at += 1;
+            }
+        }
+    }
+    tally
+}
+
+// ------------------------------------------------------------------
+// まとめる ── ブックと CSV を、順に1枚の表へ
+// ------------------------------------------------------------------
+/// 材料としての強さ。**同じ日・同じラインが2つあったら、強いほうだけ使います**
+pub const PRIORITY_BOOK: u8 = 1; // ブック(シートそのもの。VBAと同じ材料)
+pub const PRIORITY_TALLIED: u8 = 2; // 変換が残した材料／前に出した集計
+pub const PRIORITY_DETAIL: u8 = 3; // 集計明細CSV(日報が持っている欄だけ)
+pub const PRIORITY_OTHER: u8 = 4; // 停止内訳など(行は出ません)
+
+/// その相手が、集計の材料としてどれだけ元に近いか
+fn priority_of(path: &Path, grid: Option<&Vec<Vec<String>>>, coil: &[String]) -> u8 {
+    let csv = path
+        .extension()
+        .map(|one| one.to_string_lossy().to_lowercase() == "csv")
+        .unwrap_or(false);
+    if !csv {
+        return PRIORITY_BOOK;
+    }
+    let Some(grid) = grid else {
+        return PRIORITY_OTHER;
+    };
+    let Some(head) = grid.first() else {
+        return PRIORITY_OTHER;
+    };
+    for line in ["LS", "HVC"] {
+        let want = headers_for(line, coil);
+        if head.len() >= want.len() && head[..want.len()] == want[..] {
+            return PRIORITY_TALLIED;
+        }
+    }
+    if head.first().map(String::as_str) == Some(MARK_VALUE) {
+        return PRIORITY_TALLIED; // シートをCSVで保存したもの
+    }
+    if crate::tally_csv::csv_kind(head) == crate::tally_csv::DETAIL_CSV {
+        PRIORITY_DETAIL
+    } else {
+        PRIORITY_OTHER
+    }
+}
+
+/// ブックと CSV を順に読み、1枚の表にする。
+///
+/// `paths` の順がそのまま**積む順**です(上詰めの補完は並び順で結果が変わる)。
+///
+/// **CSVは先に1度のぞきます** ── 停止内訳CSVの内訳名を、集計明細CSVを読むときに
+/// 使うためです(入れた順に左右されないよう、先に全部集めます)。
+///
+/// **同じ日・同じラインを2回積みません**(ブック > 前に出した集計 > 集計明細)。
+/// 飛ばしたほうは理由を言います ── 黙って捨てません。
+pub fn build(
+    paths: &[PathBuf],
+    any_sheet: bool,
+    coil: &[String],
+    master_names: &crate::tally_csv::StopNames,
+) -> Tally {
+    let mut tally = Tally {
+        any_sheet,
+        ..Tally::default()
+    };
+    // ①CSVを先に1度のぞく(停止の内訳名を集める)
+    let mut grids: BTreeMap<PathBuf, Vec<Vec<String>>> = BTreeMap::new();
+    let mut stop_names = crate::tally_csv::StopNames::new();
+    for path in paths {
+        let csv = path
+            .extension()
+            .map(|one| one.to_string_lossy().to_lowercase() == "csv")
+            .unwrap_or(false);
+        if !csv {
+            continue;
+        }
+        let Ok(grid) = crate::tally_csv::read_grid(path) else {
+            continue;
+        };
+        if let Some(head) = grid.first() {
+            if crate::tally_csv::csv_kind(head) == crate::tally_csv::STOPS_CSV {
+                for (key, label) in crate::tally_csv::stop_names(&grid) {
+                    stop_names.entry(key).or_insert(label);
+                }
+            }
+        }
+        grids.insert(path.clone(), grid);
+    }
+    // **受け皿は設定部の停止内訳CSV。** 一緒に入れたCSVのほうが先
+    for (key, label) in master_names {
+        stop_names
+            .entry(key.clone())
+            .or_insert_with(|| label.clone());
+    }
+
+    // ②読む(この時点では積みません)
+    struct Found {
+        label: String,
+        line: String,
+        priority: u8,
+        rows: Vec<Vec<String>>,
+        at: usize,
+    }
+    let mut found: Vec<Found> = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let csv = path
+            .extension()
+            .map(|one| one.to_string_lossy().to_lowercase() == "csv")
+            .unwrap_or(false);
+        if csv {
+            let (rows, result) =
+                crate::tally_csv::take_csv(path, grids.get(path), &stop_names, coil);
+            let priority = priority_of(path, grids.get(path), coil);
+            let line = result.line.clone();
+            tally.sheets.push(result);
+            found.push(Found {
+                label: name,
+                line,
+                priority,
+                rows,
+                at: tally.sheets.len() - 1,
+            });
+            continue;
+        }
+        match xlsx_read::read_sheets(path) {
+            Err(NotXlsx(reason)) => tally.errors.push((name, reason)),
+            Ok(sheets) => {
+                for sheet in sheets {
+                    let (rows, result) = take_sheet(&sheet, &name, any_sheet, "", coil);
+                    let line = result.line.clone();
+                    tally.sheets.push(result);
+                    found.push(Found {
+                        label: name.clone(),
+                        line,
+                        priority: PRIORITY_BOOK,
+                        rows,
+                        at: tally.sheets.len() - 1,
+                    });
+                }
+            }
+        }
+    }
+
+    // ③重なった日を間引く(**元に近いほうを残す**)
+    let mut best: BTreeMap<(String, String), u8> = BTreeMap::new();
+    for one in &found {
+        for row in &one.rows {
+            let key = (row.first().cloned().unwrap_or_default(), one.line.clone());
+            let now = best.get(&key).copied().unwrap_or(u8::MAX);
+            best.insert(key, now.min(one.priority));
+        }
+    }
+    let mut holder: BTreeMap<(String, String), (usize, String)> = BTreeMap::new();
+    // 順に見ます(前のものが取った日は、あとのものからは取りません)
+    #[allow(clippy::needless_range_loop)]
+    for place in 0..found.len() {
+        let mut kept: Vec<Vec<String>> = Vec::new();
+        let mut same: Vec<String> = Vec::new();
+        let label = found[place].label.clone();
+        let line = found[place].line.clone();
+        let priority = found[place].priority;
+        for row in &found[place].rows {
+            let key = (row.first().cloned().unwrap_or_default(), line.clone());
+            match holder.get(&key) {
+                Some((at, _)) if *at == place => kept.push(row.clone()), // 同じ相手の続き
+                None if best.get(&key).copied().unwrap_or(priority) == priority => {
+                    holder.insert(key, (place, label.clone()));
+                    kept.push(row.clone());
+                }
+                found_holder => {
+                    let winner = found_holder
+                        .map(|(_, name)| name.clone())
+                        .unwrap_or_else(|| "もっと元に近いもの".to_string());
+                    if !same.contains(&winner) {
+                        same.push(winner);
+                    }
+                }
+            }
+        }
+        let at = found[place].at;
+        tally.sheets[at].rows = kept.len();
+        if !same.is_empty() {
+            let told = same.join("／");
+            if kept.is_empty() {
+                tally.sheets[at].skipped = format!(
+                    "同じ日のぶんを {told} から拾っています。二重に数えないよう、                     こちらは飛ばしました"
+                );
+            } else {
+                tally.sheets[at].note = format!(
+                    "同じ日のぶんは {told} から拾っています                     (二重に数えないよう、重なった日は飛ばしました)"
+                );
+            }
+        }
+        found[place].rows = kept;
+    }
+
+    // ④渡された順に積む
+    for one in &found {
+        tally
+            .lines
+            .extend(std::iter::repeat_n(one.line.clone(), one.rows.len()));
+        tally.rows.extend(one.rows.iter().cloned());
+    }
+
+    // **ラインごとに埋めます**(混ぜたまま埋めると板の行に機側の値が入ります)
     let mut order: Vec<String> = Vec::new();
     for line in &tally.lines {
         if !order.contains(line) {
@@ -706,15 +932,16 @@ mod tests {
     }
 
     fn コイル() -> Vec<String> {
-        vec!["LS".to_string()]
+        vec!["LS".to_string()] // 設定は前の名前のまま(当て方で吸収します)
     }
 
     #[test]
     fn 呼び名をラインに当てる() {
-        assert_eq!(line_name("機側"), "LS");
-        assert_eq!(line_name("ﾄｯﾄ"), "TOT");
-        assert_eq!(line_name("トット"), "TOT");
-        assert_eq!(line_name("l-1"), "L1", "書き方が揺れても当てます");
+        // **共通部品の答え**(日報の正規の呼び名)をそのまま返します
+        assert_eq!(line_name("機側"), "機側");
+        assert_eq!(line_name("LS"), "機側", "前の名前も読み替えます");
+        assert_eq!(line_name("トット"), "トット");
+        assert_eq!(line_name("TOT"), "トット");
         assert_eq!(line_name("よその線"), "よその線", "当たらなければそのまま");
         assert_eq!(line_name("  "), "");
     }
@@ -728,11 +955,8 @@ mod tests {
 
     #[test]
     fn 拾う行の条件はvbaと同じ() {
-        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
-            pairs
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
+        let row = |pairs: &[(&'static str, &'static str)]| -> BTreeMap<&'static str, &'static str> {
+            pairs.iter().copied().collect()
         };
         assert!(wanted(&row(&[("L", "9")])), "終了時刻がある行");
         assert!(
@@ -749,14 +973,8 @@ mod tests {
     #[test]
     fn 最終行はl列で決まる() {
         let mut rows: Rows = BTreeMap::new();
-        rows.insert(
-            8,
-            [("L".to_string(), "9".to_string())].into_iter().collect(),
-        );
-        rows.insert(
-            12,
-            [("D".to_string(), "X".to_string())].into_iter().collect(),
-        );
+        rows.insert(8, [("L", "9")].into_iter().collect());
+        rows.insert(12, [("D", "X")].into_iter().collect());
         assert_eq!(last_row_of(&rows), 8, "L列のいちばん下");
         assert_eq!(last_row_of(&BTreeMap::new()), 1, "1つも無ければ 1");
     }
@@ -818,7 +1036,7 @@ mod tests {
             ],
         );
         let (mut rows, result) = take_sheet(&sheet, "試し.xlsx", false, "", &コイル());
-        assert_eq!(result.line, "LS", "機側 → LS");
+        assert_eq!(result.line, "機側", "共通部品の呼び名(以前は LS)");
         assert_eq!(result.rows, 3);
         assert_eq!(result.last_row, 10);
         assert_eq!(rows[0][0], "2026年8月23日", "1列目は日付");
@@ -837,6 +1055,11 @@ mod tests {
     fn 板とコイルで後ろの列が入れ替わる() {
         let coil = コイル();
         assert_eq!(columns_for("LS", &coil).len(), 22);
+        assert_eq!(
+            columns_for("機側", &coil).len(),
+            22,
+            "呼び名が変わっても同じ並び"
+        );
         assert_eq!(columns_for("HVC", &coil).len(), 21);
         assert_eq!(headers_for("LS", &coil).len(), 23);
         assert_eq!(headers_for("HVC", &coil).len(), 22);

@@ -28,7 +28,8 @@ fn main() {
             let any = std::env::var("XLCSV_ANY")
                 .map(|one| one == "1")
                 .unwrap_or(false);
-            let found = tally::build_books(&books, any, &coil);
+            // ブックも CSV も、同じ道(`build`)で積みます
+            let found = tally::build(&books, any, &coil, &xlcsv_core::tally_csv::StopNames::new());
             let made = tally::write_csvs(&found.rows, &found.lines, Path::new(&args[1]), &coil)
                 .expect("書けません");
             serde_json::json!({

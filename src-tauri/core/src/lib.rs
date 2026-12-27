@@ -23,6 +23,8 @@
 pub mod assets;
 pub mod bridge;
 pub mod browser;
+pub mod check;
+pub mod cli;
 pub mod flash;
 pub mod html;
 pub mod log;
@@ -35,8 +37,12 @@ pub mod plate_paper;
 pub mod plate_source;
 pub mod report_db;
 pub mod router;
+pub mod run;
 pub mod settings;
 pub mod tally;
+pub mod tally_csv;
+pub mod totals;
+pub mod workday;
 pub mod xlsx;
 pub mod xlsx_read;
 
