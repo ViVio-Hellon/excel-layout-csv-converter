@@ -152,8 +152,11 @@ jobs:
           $old = (Resolve-Path "$try/いまの版").Path
           $new = (Resolve-Path "$try/新しい版").Path
           $log = Join-Path (Resolve-Path $try).Path "比べた結果.txt"
-          & $exe --compare $old $new --log $log *> "$try/画面.txt"
-          Write-Host "終了コード: $LASTEXITCODE"
+          # **窓のアプリは待ってもらえません** ── Start-Process -Wait で待ちます
+          $ran = Start-Process -FilePath $exe -Wait -PassThru -NoNewWindow `
+            -ArgumentList @("--compare", $old, $new, "--log", $log) `
+            -RedirectStandardOutput "$try/画面.txt" -RedirectStandardError "$try/誤り.txt"
+          Write-Host "終了コード: $($ran.ExitCode)"
           Get-ChildItem $try | Format-Table Name, Length | Out-String | Write-Host
           Write-Host "--- 画面 ---"
           Get-Content "$try/画面.txt" | Write-Host
@@ -174,8 +177,10 @@ jobs:
           $books = (Resolve-Path "$try/ブック").Path
           $out = Join-Path (Resolve-Path $try).Path "変換"
           $runlog = Join-Path (Resolve-Path $try).Path "変換の記録.txt"
-          & $exe --convert --books $books --out $out --log $runlog *> "$try/変換画面.txt"
-          Write-Host "終了コード: $LASTEXITCODE"
+          $ran = Start-Process -FilePath $exe -Wait -PassThru -NoNewWindow `
+            -ArgumentList @("--convert", "--books", $books, "--out", $out, "--log", $runlog) `
+            -RedirectStandardOutput "$try/変換画面.txt" -RedirectStandardError "$try/変換誤り.txt"
+          Write-Host "終了コード: $($ran.ExitCode)"
           Get-Content "$try/変換画面.txt" | Write-Host
           if (-not (Test-Path $runlog)) { throw "変換の記録が作られていません" }
           Get-Content $runlog | Write-Host
