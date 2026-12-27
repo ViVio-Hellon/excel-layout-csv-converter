@@ -14,7 +14,65 @@
 //! **そのほかの違い**を分けて出します。
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+
+/// 画面に出しつつ、**メモ帳で読めるファイル**にも溜めるところ
+///
+/// 窓のアプリ(`windows_subsystem = "windows"`)は、PowerShell から動かしても
+/// 文字が出ないことがあります ── **ファイルに必ず残す**のはそのためです。
+#[derive(Default)]
+pub struct Report {
+    lines: Vec<String>,
+}
+
+impl Report {
+    pub fn say(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        println!("{text}");
+        self.lines.push(text);
+    }
+
+    /// 書けたら道を返します(書けなくても止めません)
+    pub fn save(&self, path: &Path) -> Option<PathBuf> {
+        self.write_to(path, false)
+    }
+
+    /// 同じファイルの続きに書く(変換のあとに、比べた結果を足すため)
+    pub fn append(&self, path: &Path) -> Option<PathBuf> {
+        self.write_to(path, true)
+    }
+
+    fn write_to(&self, path: &Path, add: bool) -> Option<PathBuf> {
+        if let Some(folder) = path.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let adding = add && path.is_file();
+        let mut file = if adding {
+            std::fs::OpenOptions::new().append(true).open(path).ok()?
+        } else {
+            std::fs::File::create(path).ok()?
+        };
+        // メモ帳で読めるように **BOM付きUTF-8・CRLF**
+        if !adding {
+            file.write_all("\u{feff}".as_bytes()).ok()?;
+        }
+        for line in &self.lines {
+            file.write_all(line.replace('\n', "\r\n").as_bytes()).ok()?;
+            file.write_all(b"\r\n").ok()?;
+        }
+        Some(path.to_path_buf())
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
+    }
+
+    /// 画面には出さず、ファイルにだけ残す(画面に出す形と分けたいとき)
+    pub fn lines_push(&mut self, text: impl Into<String>) {
+        self.lines.push(text.into());
+    }
+}
 
 /// 日報 4.54.5 で変わったところ。**ここに出る違いは想定内**です
 const KNOWN: [(&str, &str); 5] = [
@@ -115,6 +173,15 @@ fn files_in(root: &Path) -> BTreeMap<String, PathBuf> {
     found
 }
 
+/// **置き場所が移ったもの**(片方にしか無くてよいもの)だけ
+fn moved_of(name: &str) -> Option<&'static str> {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    if file.starts_with("計算内容") || file.starts_with("CSVの読み方") {
+        return known_of(name);
+    }
+    None
+}
+
 /// その名前が「分かっている違い」のどれかなら、その説明
 fn known_of(name: &str) -> Option<&'static str> {
     let file = name.rsplit('/').next().unwrap_or(name);
@@ -192,7 +259,10 @@ fn by_column(old: &[u8], new: &[u8]) -> ByColumn {
     ByColumn::OnlyNew(added)
 }
 
-/// **最初に違うところ**を、人が探せる形で
+/// **最初に違うところ**を、場所だけで言う。
+///
+/// **中身(値)は出しません** ── 出力には作業者名や納入先が入るので、
+/// 画面にもファイルにも**ファイル名・行・列の名前だけ**を書きます。
 fn where_of(old: &[u8], new: &[u8]) -> String {
     let at = old
         .iter()
@@ -206,36 +276,55 @@ fn where_of(old: &[u8], new: &[u8]) -> String {
         .map(|p| p + 1)
         .unwrap_or(0);
     let column = at - head + 1;
-    let piece = |data: &[u8]| -> String {
-        let from = head.min(data.len());
-        let to = (from + 120).min(data.len());
-        String::from_utf8_lossy(&data[from..to])
-            .trim_end_matches(['\r', '\n'])
-            .to_string()
-    };
-    format!(
-        "{row}行目の{column}文字目から違います\n     いまの版: {}\n     新しい版: {}",
-        piece(old),
-        piece(new)
-    )
+    format!("{row}行目の{column}文字目から違います")
 }
 
-/// 2つのフォルダを1バイトずつくらべ、画面に出す
-pub fn compare(old_dir: &Path, new_dir: &Path) -> i32 {
+/// 2つのフォルダをくらべ、**画面と `log` のファイル**に書く
+pub fn compare(old_dir: &Path, new_dir: &Path, log: Option<&Path>) -> i32 {
+    compare_with(old_dir, new_dir, log.map(|path| (path, false)))
+}
+
+/// `add` を立てると、同じファイルの**続き**に書きます
+pub fn compare_with(old_dir: &Path, new_dir: &Path, log: Option<(&Path, bool)>) -> i32 {
+    let mut out = Report::default();
+    let code = compare_into(&mut out, old_dir, new_dir);
+    if let Some((path, add)) = log {
+        let saved = if add {
+            out.append(path)
+        } else {
+            out.save(path)
+        };
+        match saved {
+            Some(path) => println!("結果を書きました: {}", path.display()),
+            None => println!("結果を書けませんでした: {}", path.display()),
+        }
+    }
+    code
+}
+
+/// くらべた中身。**値は書きません**(ファイル名・行・列の名前だけ)
+pub fn compare_into(out: &mut Report, old_dir: &Path, new_dir: &Path) -> i32 {
+    out.say(format!("いまの版: {}", old_dir.display()));
+    out.say(format!("新しい版: {}", new_dir.display()));
+    out.say("");
     if !old_dir.is_dir() || !new_dir.is_dir() {
-        println!(
+        out.say(format!(
             "フォルダがありません: {} / {}",
             old_dir.display(),
             new_dir.display()
-        );
+        ));
         return 2;
     }
-    // いまの版のほうを、新しい版の呼び名に読み替えてから並べます
-    let left: BTreeMap<String, PathBuf> = files_in(old_dir)
-        .into_iter()
-        .map(|(name, path)| (fold_line(&name), path))
-        .collect();
-    let right = files_in(new_dir);
+    // **両方とも**新しい版の呼び名に読み替えてから並べます
+    // (どちらの版で出したフォルダでも、同じものを突き合わせられるように)
+    let fold = |found: BTreeMap<String, PathBuf>| -> BTreeMap<String, PathBuf> {
+        found
+            .into_iter()
+            .map(|(name, path)| (fold_line(&name), path))
+            .collect()
+    };
+    let left = fold(files_in(old_dir));
+    let right = fold(files_in(new_dir));
     let mut same = 0usize;
     let mut kept = 0usize; // 増えた列のほかは同じだったもの
     let mut found: Vec<Difference> = Vec::new();
@@ -244,17 +333,19 @@ pub fn compare(old_dir: &Path, new_dir: &Path) -> i32 {
     names.dedup();
     for name in names {
         match (left.get(name), right.get(name)) {
+            // **片方にしか無いのは、置き場所が移ったものだけ**が想定内です
+            // (計算内容・CSVの読み方)。ほかは分かっていない違いにします
             (Some(_), None) => found.push(Difference {
                 name: name.clone(),
                 reason: "新しい版にありません".into(),
                 detail: String::new(),
-                known: known_of(name),
+                known: moved_of(name),
             }),
             (None, Some(_)) => found.push(Difference {
                 name: name.clone(),
                 reason: "いまの版にありません(増えています)".into(),
                 detail: String::new(),
-                known: known_of(name),
+                known: moved_of(name),
             }),
             (Some(a), Some(b)) => {
                 let (old, new) = (
@@ -305,35 +396,36 @@ pub fn compare(old_dir: &Path, new_dir: &Path) -> i32 {
     let (known, other): (Vec<&Difference>, Vec<&Difference>) =
         found.iter().partition(|one| one.known.is_some());
     if !other.is_empty() {
-        println!("── 分かっていない違い({}本)", other.len());
+        out.say(format!("── 分かっていない違い({}本)", other.len()));
         for one in &other {
-            println!("× {}  {}", one.name, one.reason);
+            out.say(format!("× {}  {}", one.name, one.reason));
             if !one.detail.is_empty() {
-                println!("     {}", one.detail);
+                out.say(format!("     {}", one.detail));
             }
         }
-        println!();
+        out.say("");
     }
     if !known.is_empty() {
-        println!(
+        out.say(format!(
             "── 分かっている違い({}本。日報 4.54.5 で変わったところ)",
             known.len()
-        );
+        ));
         for one in &known {
-            println!("△ {}  {}", one.name, one.known.unwrap_or(""));
+            out.say(format!("△ {}  {}", one.name, one.known.unwrap_or("")));
         }
-        println!();
+        out.say("");
     }
-    println!(
+    out.say(format!(
         "そっくり同じ: {same}本 / 増えた列のほかは同じ: {kept}本 / 違い: {}本(うち分かっているもの {}本)",
         found.len(),
         known.len()
-    );
+    ));
     if other.is_empty() {
-        println!("**分かっていない違いはありません。**");
+        out.say("**分かっていない違いはありません。**");
         0
     } else {
-        println!("**分かっていない違いがあります。** 上の場所を知らせてください(値は要りません)。");
+        out.say("**分かっていない違いがあります。** 上の場所(ファイル名・行・列の名前)を知らせてください。");
+        out.say("**値は書いていません** ── 作業者名や納入先が入るためです。");
         1
     }
 }
@@ -345,13 +437,17 @@ pub fn convert(
     out: &Path,
     line: &str,
     stop_csv: Option<&Path>,
+    log: Option<&Path>,
 ) -> i32 {
+    let mut report = Report::default();
     if books.is_empty() {
         println!("--books にブックのフォルダを渡してください");
         return 2;
     }
     let coil = crate::tally::coil_lines(root);
+    let mut said: Vec<String> = Vec::new();
     let found = crate::run::convert(books, out, line, false, stop_csv, &coil, |one, at, all| {
+        // **画面には検算の中身まで**出します(数が入るので、ファイルには書きません)
         println!(
             "{at}/{all} {} {}",
             one.name,
@@ -366,22 +462,42 @@ pub fn convert(
                 format!("読めませんでした: {}", one.error)
             }
         );
+        said.push(format!(
+            "{at}/{all} {} {}",
+            one.name,
+            if one.ok() {
+                format!("読めました({}ページ {}行)", one.pages, one.rows)
+            } else {
+                "読めませんでした".to_string()
+            }
+        ));
     });
-    println!();
-    println!(
+    for text in said {
+        report.lines_push(text);
+    }
+    report.lines_push("");
+    report.say(format!(
         "読めた {}冊 / 全部で {}冊。数が合った {}冊。書いたCSV {}本 → {}",
         found.read_ok().len(),
         found.files.len(),
         found.verified().len(),
         found.written.len(),
         out.display()
-    );
+    ));
     for one in found.suspect() {
+        // **ファイルには名前だけ**(どこがいくつ違うかは画面に出します)
         println!(
             "! 数がシートと合いません: {} ── {}",
             one.name,
             one.verify.summary()
         );
+        report.lines_push(format!("! 数がシートと合いません: {}", one.name));
+    }
+    if let Some(path) = log {
+        match report.save(path) {
+            Some(path) => println!("結果を書きました: {}", path.display()),
+            None => println!("結果を書けませんでした: {}", path.display()),
+        }
     }
     if found.read_ok().len() == found.files.len() {
         0
@@ -398,16 +514,29 @@ pub fn run(root: &Path, args: &[String]) -> Option<i32> {
     match first {
         "--compare" => {
             if args.len() < 3 {
-                println!("使い方: ExcelCsvConverter.exe --compare <フォルダA> <フォルダB>");
+                println!(
+                    "使い方: ExcelCsvConverter.exe --compare <フォルダA> <フォルダB> \
+                     [--log <結果のファイル> | --log-add <結果のファイル>]"
+                );
                 return Some(2);
             }
-            Some(compare(Path::new(&args[1]), Path::new(&args[2])))
+            // `--log <ファイル>` を付けると、結果をメモ帳で読める形で残します
+            let log = args
+                .iter()
+                .position(|one| one == "--log")
+                .and_then(|at| args.get(at + 1));
+            Some(compare(
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                log.map(Path::new),
+            ))
         }
         "--convert" => {
             let mut books: Vec<PathBuf> = Vec::new();
             let mut out = PathBuf::new();
             let mut line = String::new();
             let mut stop_csv: Option<PathBuf> = None;
+            let mut log: Option<PathBuf> = None;
             let mut at = 1;
             while at < args.len() {
                 let value = args.get(at + 1).cloned().unwrap_or_default();
@@ -428,6 +557,10 @@ pub fn run(root: &Path, args: &[String]) -> Option<i32> {
                         stop_csv = Some(PathBuf::from(value));
                         at += 1;
                     }
+                    "--log" => {
+                        log = Some(PathBuf::from(value));
+                        at += 1;
+                    }
                     other => println!("知らない指定です: {other}"),
                 }
                 at += 1;
@@ -435,11 +568,19 @@ pub fn run(root: &Path, args: &[String]) -> Option<i32> {
             if out.as_os_str().is_empty() {
                 println!(
                     "使い方: ExcelCsvConverter.exe --convert --books <ブックのフォルダ> \
-                     --out <出す先> [--line <ライン>] [--stop-csv <停止内訳CSV>]"
+                     --out <出す先> [--line <ライン>] [--stop-csv <停止内訳CSV>] \
+                     [--log <結果のファイル>]"
                 );
                 return Some(2);
             }
-            Some(convert(root, &books, &out, &line, stop_csv.as_deref()))
+            Some(convert(
+                root,
+                &books,
+                &out,
+                &line,
+                stop_csv.as_deref(),
+                log.as_deref(),
+            ))
         }
         _ => None,
     }
@@ -464,7 +605,7 @@ mod tests {
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join("集計_2026-08-26_LS.csv"), "日付,枚数\r\n").unwrap();
         }
-        assert_eq!(compare(&dir.join("A"), &dir.join("B")), 0);
+        assert_eq!(compare(&dir.join("A"), &dir.join("B"), None), 0);
     }
 
     #[test]
@@ -482,24 +623,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            compare(&dir.join("A"), &dir.join("B")),
+            compare(&dir.join("A"), &dir.join("B"), None),
             0,
             "分かっている違いだけなら 0"
         );
 
-        // 集計の中身が違えば「分かっていない違い」
-        std::fs::write(a.join("集計_2026-08-26_LS.csv"), "日付\r\n2026-08-26\r\n").unwrap();
-        std::fs::write(b.join("集計_2026-08-26_LS.csv"), "日付\r\n2026-08-27\r\n").unwrap();
+        // 集計に列が増えただけなら想定内
+        std::fs::write(
+            a.join("集計_2026-08-26_LS.csv"),
+            "日付,枚数\r\n2026-08-26,10\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            b.join("集計_2026-08-26_LS.csv"),
+            "日付,枚数,その他(分)\r\n2026-08-26,10,0\r\n",
+        )
+        .unwrap();
         assert_eq!(
-            compare(&dir.join("A"), &dir.join("B")),
+            compare(&dir.join("A"), &dir.join("B"), None),
             0,
-            "集計も分かっている違いのうち"
+            "列が増えただけなら 0"
         );
+
+        // **数が変わっていれば、分かっていない違い**(ここが要です)
+        std::fs::write(
+            b.join("集計_2026-08-26_LS.csv"),
+            "日付,枚数,その他(分)\r\n2026-08-26,11,0\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            compare(&dir.join("A"), &dir.join("B"), None),
+            1,
+            "数が変わったら言います"
+        );
+        std::fs::write(
+            b.join("集計_2026-08-26_LS.csv"),
+            "日付,枚数,その他(分)\r\n2026-08-26,10,0\r\n",
+        )
+        .unwrap();
 
         // ぜんぜん別のファイルなら分かっていない違い
         std::fs::write(a.join("なにか.txt"), "あ").unwrap();
         std::fs::write(b.join("なにか.txt"), "い").unwrap();
-        assert_eq!(compare(&dir.join("A"), &dir.join("B")), 1);
+        assert_eq!(compare(&dir.join("A"), &dir.join("B"), None), 1);
     }
 
     #[test]
@@ -529,6 +695,58 @@ mod tests {
             "HVC/集計/2026.08/26/集計_2026-08-26_HVC.csv",
             "変わらない呼び名はそのまま"
         );
+    }
+
+    #[test]
+    fn 片方にしか無いファイルは移ったものだけ許す() {
+        let dir = 置き場所("missing");
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        std::fs::create_dir_all(dir.join("B")).unwrap();
+        // 置き場所が移るもの(計算内容)は想定内
+        std::fs::write(dir.join("A").join("計算内容_2026-08-26_LS.csv"), "x").unwrap();
+        assert_eq!(compare(&dir.join("A"), &dir.join("B"), None), 0);
+        // 集計が片方に無いのは**分かっていない違い**
+        std::fs::write(dir.join("A").join("集計_2026-08-26_LS.csv"), "x").unwrap();
+        assert_eq!(compare(&dir.join("A"), &dir.join("B"), None), 1);
+    }
+
+    #[test]
+    fn 結果をメモ帳で読めるファイルに書く() {
+        let dir = 置き場所("log");
+        for side in ["A", "B"] {
+            let folder = dir.join(side);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(
+                folder.join("集計_2026-08-26_LS.csv"),
+                "日付,枚数\r\n2026-08-26,10\r\n",
+            )
+            .unwrap();
+        }
+        // 片方だけ値を変える(**値は書かれないこと**を見ます)
+        std::fs::write(
+            dir.join("B").join("集計_2026-08-26_LS.csv"),
+            "日付,枚数\r\n2026-08-26,99999\r\n",
+        )
+        .unwrap();
+        let log = dir.join("比べた結果.txt");
+        assert_eq!(compare(&dir.join("A"), &dir.join("B"), Some(&log)), 1);
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            text.starts_with('\u{feff}'),
+            "メモ帳で読めるように BOM 付き"
+        );
+        assert!(text.contains("集計_2026-08-26_LS.csv"), "{text}");
+        assert!(text.contains("「枚数」"), "行と列の名前は書きます: {text}");
+        assert!(!text.contains("99999"), "**値は書きません**: {text}");
+        assert!(text.contains("\r\n"), "改行は CRLF");
+
+        // 続きに足せること(変換の記録のあとに、比べた結果を足すため)
+        assert_eq!(
+            compare_with(&dir.join("A"), &dir.join("B"), Some((&log, true))),
+            1
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(text.matches("いまの版:").count(), 2, "2回ぶん入っています");
     }
 
     #[test]

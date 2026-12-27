@@ -239,6 +239,45 @@ fn exit_soon(app: AppHandle) {
     });
 }
 
+/// 親のコンソールへ繋ぎ直す(`cmd` / PowerShell から動かしたとき)。
+///
+/// 繋げたら、標準出力と標準エラーをそのコンソールへ向け直します ──
+/// `AttachConsole` だけでは、すでに開いている `stdout` は繋がりません。
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return; // コンソールから動かしていない(窓から開いた)
+        }
+    }
+    // 繋ぎ直す。失敗しても、ファイル(`--log`)には残ります
+    for (name, handle) in [("CONOUT$", 1u32), ("CONOUT$", 2u32)] {
+        unsafe {
+            use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::Storage::FileSystem::{
+                CreateFileA, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            };
+            use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+            let found = CreateFileA(
+                format!("{name}\0").as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if found != INVALID_HANDLE_VALUE {
+                SetStdHandle(
+                    if handle == 1 { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE },
+                    found,
+                );
+            }
+        }
+    }
+}
+
 fn main() {
     let root = app_root();
     xlcsv_core::log::start(&root);
@@ -247,6 +286,15 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         root.display()
     ));
+
+    // **窓のアプリは、そのままでは文字が出ません。**
+    // `windows_subsystem = "windows"` で作っているので、PowerShell から
+    // 動かしても親のコンソールに繋がりません ── `--convert` や `--compare`
+    // のときだけ、親のコンソールへ繋ぎ直します(無ければ何も起きません)。
+    // **それでも結果はファイルにも書きます**(`--log`)── 文字が出ない
+    // 端末でも読めるように
+    #[cfg(windows)]
+    attach_console();
 
     // **窓を出さずに済む仕事**(変換・出力の比べ)。実物のブックで
     // 「いまの版」と「新しい版」をくらべるために足しました

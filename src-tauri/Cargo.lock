@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "excel-csv-converter-desktop"
-version = "1.25.0"
+version = "1.26.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1066,6 +1066,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tokio",
+ "windows-sys 0.61.2",
  "xlcsv-core",
 ]
 
@@ -5092,7 +5093,7 @@ dependencies = [
 
 [[package]]
 name = "xlcsv-core"
-version = "1.25.0"
+version = "1.26.0"
 dependencies = [
  "axum",
  "bytes",

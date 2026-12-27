@@ -8,7 +8,7 @@ members = ["core"]
 
 [package]
 name = "excel-csv-converter-desktop"
-version = "1.25.0"
+version = "1.26.0"
 edition = "2021"
 publish = false
 
@@ -33,6 +33,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 xlcsv-core = { path = "core" }
 tokio = { version = "1", features = ["rt"] }
+
+[target."cfg(windows)".dependencies]
+# コンソールへ繋ぎ直すため(`--convert` / `--compare` のとき)
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
 
 [profile.release]
 opt-level = "s"

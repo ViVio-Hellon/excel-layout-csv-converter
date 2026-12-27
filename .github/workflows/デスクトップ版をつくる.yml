@@ -94,7 +94,7 @@ jobs:
           foreach ($name in @("app", "converter", "config", "vendor", "docs")) {
             Copy-Item $name $dist -Recurse
           }
-          foreach ($name in @("Start.vbs", "start.bat", "stop.bat",
+          foreach ($name in @("Start.vbs", "start.bat", "stop.bat", "比べる.bat",
                               "start_app.py", "bridge.py", "server.py",
                               "boot_server.py", "convert.py", "launch_guard.py",
                               "process_manager.py", "README.md",
@@ -128,6 +128,73 @@ jobs:
 
       # `path` に**親(dist)**を渡すのが要点です(配るフォルダそのものを
       # 渡すと、その階層が落ちて展開したときにばらばらになります)
+      # **窓のアプリでも文字とファイルが出るか**を、手順書のとおりに通します
+      # (`--convert` / `--compare` / `比べる.bat`)。実物のブックは使いません
+      - name: 手順どおりに動かす(CLI と 比べる.bat)
+        shell: pwsh
+        env:
+          XLCSV_NO_OPEN: "1" # 試しなので、メモ帳は開きません
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = "dist/ExcelCsvConverter-windows-$env:VERSION"
+          $exe = (Resolve-Path "$dist/ExcelCsvConverter.exe").Path
+          $try = "試し"
+          New-Item -ItemType Directory -Force -Path "$try/いまの版/LS/集計/2026.08/26" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$try/新しい版/機側/集計/2026.08/26" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$try/ブック" | Out-Null
+          # いまの版(14列)と 新しい版(15列)。**増えた列のほかは同じ**にします
+          Set-Content -Encoding utf8 "$try/いまの版/LS/集計/2026.08/26/集計_2026-08-26_LS.csv" @(
+            "日付,ライン,枚数", "2026-08-26,LS,10")
+          Set-Content -Encoding utf8 "$try/新しい版/機側/集計/2026.08/26/集計_2026-08-26_機側.csv" @(
+            "日付,ライン,枚数,その他(分)", "2026-08-26,機側,10,0")
+
+          Write-Host "=== --compare(画面とファイル) ==="
+          & $exe --compare "$try/いまの版" "$try/新しい版" --log "$try/比べた結果.txt" *> "$try/画面.txt"
+          Get-Content "$try/画面.txt"
+          Get-Content "$try/比べた結果.txt"
+          if (-not (Select-String -Path "$try/比べた結果.txt" -Pattern "分かっていない違いはありません" -Quiet)) {
+            throw "結果のファイルが違います"
+          }
+          if (-not (Select-String -Path "$try/画面.txt" -Pattern "そっくり同じ" -Quiet)) {
+            throw "画面に出ていません"
+          }
+          if (Select-String -Path "$try/比べた結果.txt" -Pattern "10" -Quiet) {
+            throw "結果のファイルに値が入っています"
+          }
+
+          Write-Host "=== --convert(ブックが無くても止まらない) ==="
+          & $exe --convert --books "$try/ブック" --out "$try/変換" --log "$try/変換の記録.txt" *> "$try/変換画面.txt"
+          Get-Content "$try/変換画面.txt"
+          Get-Content "$try/変換の記録.txt"
+
+          Write-Host "=== 比べる.bat(1回目: 入れ物を作って案内) ==="
+          New-Item -ItemType Directory -Force -Path "$try/bat" | Out-Null
+          Copy-Item $exe "$try/bat/"
+          Copy-Item "比べる.bat" "$try/bat/"
+          Copy-Item -Recurse config "$try/bat/config"
+          Push-Location "$try/bat"
+          cmd /c "比べる.bat < nul > 案内.txt 2>&1"
+          Get-Content 案内.txt
+          if (-not (Test-Path "ブック")) { throw "ブックのフォルダを作っていません" }
+          if (-not (Test-Path "いまの版")) { throw "いまの版のフォルダを作っていません" }
+          if (-not (Select-String -Path 案内.txt -Pattern "入れるものがそろっていません" -Quiet)) {
+            throw "案内が出ていません"
+          }
+          Pop-Location
+
+          Write-Host "=== 比べる.bat(2回目: 中身を入れて通す) ==="
+          Copy-Item -Recurse "$try/いまの版/LS" "$try/bat/いまの版/LS"
+          New-Item -ItemType File -Force -Path "$try/bat/ブック/からっぽ.xlsx" | Out-Null
+          Push-Location "$try/bat"
+          cmd /c "比べる.bat < nul > 流し.txt 2>&1"
+          Get-Content 流し.txt
+          if (-not (Test-Path "比べた結果.txt")) { throw "結果のファイルがありません" }
+          Get-Content 比べた結果.txt
+          if (-not (Select-String -Path 比べた結果.txt -Pattern "いまの版:" -Quiet)) {
+            throw "比べた結果が書かれていません"
+          }
+          Pop-Location
+
       - name: 配るもの(フォルダまるごと)
         uses: actions/upload-artifact@v4
         with:

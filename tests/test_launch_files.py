@@ -30,7 +30,10 @@ sys.path.insert(0, str(ROOT))
 #   Start.vbs … 通常起動。**利用者がダブルクリックするのはこれ1つ**
 #   start.bat … 診断起動(コンソールを開いたまま経過を出す)
 #   stop.bat  … 停止
-LAUNCH_FILES = ("Start.vbs", "start.bat", "stop.bat")
+#   比べる.bat … いまの版と新しい版の出力をくらべる(**移行のあいだだけ**。
+#                 ふだんの起動には使いません。第5段で Python を外したあと、
+#                 比べ終わったら消します ── `docs/実物のブックで比べる.md`)
+LAUNCH_FILES = ("Start.vbs", "start.bat", "stop.bat", "比べる.bat")
 
 
 class LaunchFileTests(unittest.TestCase):
@@ -68,7 +71,7 @@ class LaunchFileTests(unittest.TestCase):
 
     def test_batはchcpより前をASCIIに保つ(self) -> None:
         """コードページを変える前の非ASCIIは、その時点で化けます。"""
-        for name in ("start.bat", "stop.bat"):
+        for name in ("start.bat", "stop.bat", "比べる.bat"):
             raw = (ROOT / name).read_bytes()
             with self.subTest(name=name):
                 index = raw.find(b"chcp 932")
@@ -78,7 +81,7 @@ class LaunchFileTests(unittest.TestCase):
 
     def test_batは共有フォルダでも動く(self) -> None:
         """`\\\\サーバ\\...` は現在地にできないので `pushd` を使う。"""
-        for name in ("start.bat", "stop.bat"):
+        for name in ("start.bat", "stop.bat", "比べる.bat"):
             text = (ROOT / name).read_text(encoding="cp932")
             with self.subTest(name=name):
                 self.assertIn('pushd "%~dp0"', text)
