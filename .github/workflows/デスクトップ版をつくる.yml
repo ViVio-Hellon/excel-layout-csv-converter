@@ -192,12 +192,11 @@ jobs:
           Copy-Item -Recurse config "$try/bat/config"
           Push-Location "$try/bat"
           cmd /c "比べる.bat < nul > 案内.txt 2>&1"
-          Get-Content 案内.txt
           if (-not (Test-Path "ブック")) { throw "ブックのフォルダを作っていません" }
           if (-not (Test-Path "いまの版")) { throw "いまの版のフォルダを作っていません" }
-          if (-not (Select-String -Path 案内.txt -Pattern "入れるものがそろっていません" -Quiet)) {
-            throw "案内が出ていません"
-          }
+          # bat の出す文字は CP932 です(日本語Windowsのコンソール)
+          $案内 = (Get-Content 案内.txt -Encoding 932 -Raw)
+          if ($案内 -notmatch "入れるものがそろっていません") { throw "案内が出ていません" }
           Pop-Location
 
           Write-Host "=== 比べる.bat(2回目: 中身を入れて通す) ==="
@@ -205,12 +204,13 @@ jobs:
           New-Item -ItemType File -Force -Path "$try/bat/ブック/からっぽ.xlsx" | Out-Null
           Push-Location "$try/bat"
           cmd /c "比べる.bat < nul > 流し.txt 2>&1"
-          Get-Content 流し.txt
+          Get-Content 流し.txt -Encoding 932 | Write-Host
           if (-not (Test-Path "比べた結果.txt")) { throw "結果のファイルがありません" }
-          Get-Content 比べた結果.txt
-          if (-not (Select-String -Path 比べた結果.txt -Pattern "いまの版:" -Quiet)) {
-            throw "比べた結果が書かれていません"
-          }
+          # 結果のファイルは BOM付きUTF-8(メモ帳で読める形)です
+          $結果 = (Get-Content 比べた結果.txt -Raw)
+          Write-Host $結果
+          if ($結果 -notmatch "いまの版:") { throw "比べた結果が書かれていません" }
+          if ($結果 -notmatch "読めた") { throw "変換のぶんが書かれていません(続きに足せていません)" }
           Pop-Location
 
       - name: 配るもの(フォルダまるごと)
