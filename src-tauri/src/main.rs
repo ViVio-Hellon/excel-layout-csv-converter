@@ -241,26 +241,34 @@ fn exit_soon(app: AppHandle) {
 
 /// 親のコンソールへ繋ぎ直す(`cmd` / PowerShell から動かしたとき)。
 ///
-/// 繋げたら、標準出力と標準エラーをそのコンソールへ向け直します ──
-/// `AttachConsole` だけでは、すでに開いている `stdout` は繋がりません。
+/// **すでに向け先があるものは触りません。** `> ファイル` や `| 次のもの` で
+/// 受け取るつもりの出力を、こちらがコンソールへ向け直してしまうと、
+/// ファイルが空になります(Actions で実際にそうなりました)。
 #[cfg(windows)]
 fn attach_console() {
-    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileA, GetFileType, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN,
+        OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
+
     unsafe {
         if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
             return; // コンソールから動かしていない(窓から開いた)
         }
-    }
-    // 繋ぎ直す。失敗しても、ファイル(`--log`)には残ります
-    for (name, handle) in [("CONOUT$", 1u32), ("CONOUT$", 2u32)] {
-        unsafe {
-            use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-            use windows_sys::Win32::Storage::FileSystem::{
-                CreateFileA, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-            };
-            use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
-            let found = CreateFileA(
-                format!("{name}\0").as_ptr(),
+        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let now = GetStdHandle(which);
+            // **向け先があるなら、そのまま**(ファイルや次のものへ渡っています)
+            if !now.is_null() && now != INVALID_HANDLE_VALUE && GetFileType(now) != FILE_TYPE_UNKNOWN
+            {
+                continue;
+            }
+            let console = CreateFileA(
+                c"CONOUT$".as_ptr() as *const u8,
                 GENERIC_READ | GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
@@ -268,11 +276,8 @@ fn attach_console() {
                 0,
                 std::ptr::null_mut(),
             );
-            if found != INVALID_HANDLE_VALUE {
-                SetStdHandle(
-                    if handle == 1 { STD_OUTPUT_HANDLE } else { STD_ERROR_HANDLE },
-                    found,
-                );
+            if console != INVALID_HANDLE_VALUE {
+                SetStdHandle(which, console);
             }
         }
     }

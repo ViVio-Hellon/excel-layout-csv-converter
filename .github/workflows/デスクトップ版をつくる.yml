@@ -149,23 +149,36 @@ jobs:
             "日付,ライン,枚数,その他(分)", "2026-08-26,機側,10,0")
 
           Write-Host "=== --compare(画面とファイル) ==="
-          & $exe --compare "$try/いまの版" "$try/新しい版" --log "$try/比べた結果.txt" *> "$try/画面.txt"
-          Get-Content "$try/画面.txt"
-          Get-Content "$try/比べた結果.txt"
-          if (-not (Select-String -Path "$try/比べた結果.txt" -Pattern "分かっていない違いはありません" -Quiet)) {
+          $old = (Resolve-Path "$try/いまの版").Path
+          $new = (Resolve-Path "$try/新しい版").Path
+          $log = Join-Path (Resolve-Path $try).Path "比べた結果.txt"
+          & $exe --compare $old $new --log $log *> "$try/画面.txt"
+          Write-Host "終了コード: $LASTEXITCODE"
+          Get-ChildItem $try | Format-Table Name, Length | Out-String | Write-Host
+          Write-Host "--- 画面 ---"
+          Get-Content "$try/画面.txt" | Write-Host
+          if (-not (Test-Path $log)) { throw "結果のファイルが作られていません" }
+          Write-Host "--- 比べた結果.txt ---"
+          Get-Content $log | Write-Host
+          if (-not (Select-String -Path $log -Pattern "分かっていない違いはありません" -Quiet)) {
             throw "結果のファイルが違います"
           }
           if (-not (Select-String -Path "$try/画面.txt" -Pattern "そっくり同じ" -Quiet)) {
             throw "画面に出ていません"
           }
-          if (Select-String -Path "$try/比べた結果.txt" -Pattern "10" -Quiet) {
+          if (Select-String -Path $log -Pattern "10" -Quiet) {
             throw "結果のファイルに値が入っています"
           }
 
           Write-Host "=== --convert(ブックが無くても止まらない) ==="
-          & $exe --convert --books "$try/ブック" --out "$try/変換" --log "$try/変換の記録.txt" *> "$try/変換画面.txt"
-          Get-Content "$try/変換画面.txt"
-          Get-Content "$try/変換の記録.txt"
+          $books = (Resolve-Path "$try/ブック").Path
+          $out = Join-Path (Resolve-Path $try).Path "変換"
+          $runlog = Join-Path (Resolve-Path $try).Path "変換の記録.txt"
+          & $exe --convert --books $books --out $out --log $runlog *> "$try/変換画面.txt"
+          Write-Host "終了コード: $LASTEXITCODE"
+          Get-Content "$try/変換画面.txt" | Write-Host
+          if (-not (Test-Path $runlog)) { throw "変換の記録が作られていません" }
+          Get-Content $runlog | Write-Host
 
           Write-Host "=== 比べる.bat(1回目: 入れ物を作って案内) ==="
           New-Item -ItemType Directory -Force -Path "$try/bat" | Out-Null
