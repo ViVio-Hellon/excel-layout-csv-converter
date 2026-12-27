@@ -31,6 +31,58 @@ const KNOWN: [(&str, &str); 5] = [
     ),
 ];
 
+/// **ラインの呼び名は日報 4.54.5 で変わりました**(いまの版 → 新しい版)。
+/// フォルダ名とファイル名に入るので、**比べるときは同じ名前に読み替えます**
+/// ── そうしないと「片方にしかない」ばかりになり、中身がくらべられません。
+const RENAMED_LINES: [(&str, &str); 5] = [
+    ("LS", "機側"),
+    ("L1", "L-1"),
+    ("TOT", "トット"),
+    ("BALA", "バランサー"),
+    ("MARU", "中板"),
+];
+
+/// ラインの呼び名そのものを読み替える(`LS` → `機側`)。ほかはそのまま
+fn renamed(text: &str) -> &str {
+    RENAMED_LINES
+        .iter()
+        .find(|(old, _)| *old == text)
+        .map(|(_, new)| *new)
+        .unwrap_or(text)
+}
+
+/// 道の中のラインの呼び名を、新しい版の字に読み替える
+fn fold_line(name: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for (at, part) in name.split('/').enumerate() {
+        let mut part = part.to_string();
+        if at == 0 {
+            // いちばん上はラインのフォルダ
+            if let Some((_, new)) = RENAMED_LINES.iter().find(|(old, _)| *old == part) {
+                part = new.to_string();
+            }
+        } else if part.contains('_') {
+            // `集計_2026-08-26_LS.csv` のように、名前にも入ります
+            let pieces: Vec<String> = part
+                .split('_')
+                .map(|piece| {
+                    let (stem, ext) = match piece.rsplit_once('.') {
+                        Some((stem, ext)) => (stem, format!(".{ext}")),
+                        None => (piece, String::new()),
+                    };
+                    match RENAMED_LINES.iter().find(|(old, _)| *old == stem) {
+                        Some((_, new)) => format!("{new}{ext}"),
+                        None => piece.to_string(),
+                    }
+                })
+                .collect();
+            part = pieces.join("_");
+        }
+        out.push(part);
+    }
+    out.join("/")
+}
+
 /// 比べた1件
 #[derive(Debug)]
 struct Difference {
@@ -72,6 +124,74 @@ fn known_of(name: &str) -> Option<&'static str> {
         .map(|(_, why)| *why)
 }
 
+/// CSVを表として読む(BOM付きUTF-8。読めなければ `None`)
+fn table(raw: &[u8]) -> Option<Vec<Vec<String>>> {
+    let body = raw.strip_prefix(b"\xef\xbb\xbf").unwrap_or(raw);
+    let text = std::str::from_utf8(body).ok()?;
+    let mut reader = csv::ReaderBuilder::new()
+        .flexible(true)
+        .has_headers(false)
+        .from_reader(text.as_bytes());
+    let mut rows = Vec::new();
+    for record in reader.records() {
+        rows.push(record.ok()?.iter().map(str::to_string).collect());
+    }
+    Some(rows)
+}
+
+/// 列ごとにくらべた答え
+enum ByColumn {
+    /// 増えた列のほかは同じ(増えた列の名前)
+    OnlyNew(Vec<String>),
+    /// 共通の列の中身が違う(何行目の、どの列か)
+    Differs(String),
+    /// 表としてくらべられない(CSVでない・読めない)
+    Cannot,
+}
+
+/// **共通の列の中身**をくらべる。列が増えただけなのか、数が変わったのか
+fn by_column(old: &[u8], new: &[u8]) -> ByColumn {
+    let (Some(old), Some(new)) = (table(old), table(new)) else {
+        return ByColumn::Cannot;
+    };
+    let (Some(old_head), Some(new_head)) = (old.first(), new.first()) else {
+        return ByColumn::Cannot;
+    };
+    // いまの版の列が、新しい版に全部あること
+    let mut places: Vec<(String, usize, usize)> = Vec::new();
+    for (at, name) in old_head.iter().enumerate() {
+        match new_head.iter().position(|one| one == name) {
+            Some(to) => places.push((name.clone(), at, to)),
+            None => return ByColumn::Cannot, // 消えた列がある ── 行ごとに見せます
+        }
+    }
+    if old.len() != new.len() {
+        return ByColumn::Differs(format!(
+            "行の数が違います({} → {})",
+            old.len() - 1,
+            new.len() - 1
+        ));
+    }
+    for (number, (a, b)) in old.iter().zip(new.iter()).enumerate().skip(1) {
+        for (name, from, to) in &places {
+            let (x, y) = (
+                a.get(*from).map(String::as_str).unwrap_or(""),
+                b.get(*to).map(String::as_str).unwrap_or(""),
+            );
+            // **ラインの呼び名の読み替えは、違いに数えません**(分かっている違い)
+            if x != y && renamed(x) != y {
+                return ByColumn::Differs(format!("{number}行目の「{name}」"));
+            }
+        }
+    }
+    let added: Vec<String> = new_head
+        .iter()
+        .filter(|name| !old_head.contains(name))
+        .cloned()
+        .collect();
+    ByColumn::OnlyNew(added)
+}
+
 /// **最初に違うところ**を、人が探せる形で
 fn where_of(old: &[u8], new: &[u8]) -> String {
     let at = old
@@ -110,8 +230,14 @@ pub fn compare(old_dir: &Path, new_dir: &Path) -> i32 {
         );
         return 2;
     }
-    let (left, right) = (files_in(old_dir), files_in(new_dir));
+    // いまの版のほうを、新しい版の呼び名に読み替えてから並べます
+    let left: BTreeMap<String, PathBuf> = files_in(old_dir)
+        .into_iter()
+        .map(|(name, path)| (fold_line(&name), path))
+        .collect();
+    let right = files_in(new_dir);
     let mut same = 0usize;
+    let mut kept = 0usize; // 増えた列のほかは同じだったもの
     let mut found: Vec<Difference> = Vec::new();
     let mut names: Vec<&String> = left.keys().chain(right.keys()).collect();
     names.sort();
@@ -137,18 +263,39 @@ pub fn compare(old_dir: &Path, new_dir: &Path) -> i32 {
                 );
                 if old == new {
                     same += 1;
-                } else {
-                    let reason = if old.len() == new.len() {
-                        "中身が違います".to_string()
-                    } else {
-                        format!("大きさが違います({} → {} バイト)", old.len(), new.len())
-                    };
-                    found.push(Difference {
+                    continue;
+                }
+                // CSVは**列ごと**に見ます ── 列が増えただけなのか、数が変わったのか
+                match by_column(&old, &new) {
+                    ByColumn::OnlyNew(added) if !added.is_empty() => {
+                        kept += 1;
+                        found.push(Difference {
+                            name: name.clone(),
+                            reason: format!("増えた列: {}(**ほかは同じ**)", added.join(" / ")),
+                            detail: String::new(),
+                            known: known_of(name)
+                                .or(Some("列が増えただけで、前からある列の中身は同じです")),
+                        });
+                    }
+                    ByColumn::Differs(where_) => found.push(Difference {
                         name: name.clone(),
-                        reason,
-                        detail: where_of(&old, &new),
-                        known: known_of(name),
-                    });
+                        reason: format!("共通の列の中身が違います ── {where_}"),
+                        detail: String::new(),
+                        known: None, // **これは分かっていない違い**
+                    }),
+                    _ => {
+                        let reason = if old.len() == new.len() {
+                            "中身が違います".to_string()
+                        } else {
+                            format!("大きさが違います({} → {} バイト)", old.len(), new.len())
+                        };
+                        found.push(Difference {
+                            name: name.clone(),
+                            reason,
+                            detail: where_of(&old, &new),
+                            known: known_of(name),
+                        });
+                    }
                 }
             }
             (None, None) => {}
@@ -178,7 +325,7 @@ pub fn compare(old_dir: &Path, new_dir: &Path) -> i32 {
         println!();
     }
     println!(
-        "同じ: {same}本 / 違い: {}本(うち分かっているもの {}本)",
+        "そっくり同じ: {same}本 / 増えた列のほかは同じ: {kept}本 / 違い: {}本(うち分かっているもの {}本)",
         found.len(),
         known.len()
     );
@@ -353,6 +500,35 @@ mod tests {
         std::fs::write(a.join("なにか.txt"), "あ").unwrap();
         std::fs::write(b.join("なにか.txt"), "い").unwrap();
         assert_eq!(compare(&dir.join("A"), &dir.join("B")), 1);
+    }
+
+    #[test]
+    fn 列が増えただけなら中身は同じと言う() {
+        let old = "\u{feff}日付,ライン,枚数\r\n2026-08-26,LS,10\r\n".as_bytes();
+        let new = "\u{feff}日付,ライン,枚数,その他(分)\r\n2026-08-26,機側,10,0\r\n".as_bytes();
+        match by_column(old, new) {
+            ByColumn::OnlyNew(added) => assert_eq!(added, ["その他(分)"]),
+            _ => panic!("増えた列だけのはずです"),
+        }
+        // 数が変わっていれば、そこを言います
+        let changed = "\u{feff}日付,ライン,枚数,その他(分)\r\n2026-08-26,機側,11,0\r\n".as_bytes();
+        match by_column(old, changed) {
+            ByColumn::Differs(where_) => assert!(where_.contains("枚数"), "{where_}"),
+            _ => panic!("中身の違いを見つけるはずです"),
+        }
+    }
+
+    #[test]
+    fn ラインの呼び名を読み替えて並べる() {
+        assert_eq!(
+            fold_line("LS/集計/2026.08/26/集計_2026-08-26_LS.csv"),
+            "機側/集計/2026.08/26/集計_2026-08-26_機側.csv"
+        );
+        assert_eq!(
+            fold_line("HVC/集計/2026.08/26/集計_2026-08-26_HVC.csv"),
+            "HVC/集計/2026.08/26/集計_2026-08-26_HVC.csv",
+            "変わらない呼び名はそのまま"
+        );
     }
 
     #[test]
