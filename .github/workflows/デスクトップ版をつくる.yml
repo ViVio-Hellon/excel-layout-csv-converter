@@ -222,6 +222,28 @@ jobs:
       # 連携契約 v1 §9 の確かめ(見本 all-lines-graph-analysis と同じ形)。
       # -Modes は省きます(既定で desktop と browser の両方。powershell -File
       # では desktop,browser が配列になりません)
+      # ランチャー用の bat が文字を返さない件を切り分けます(あとで消します)
+      - name: 切り分け(bat から文字が出るか)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $dist = (Resolve-Path "dist/ExcelCsvConverter-windows-$env:VERSION").Path
+          $exe = Join-Path $dist "ExcelCsvConverter.exe"
+          Write-Host "=== (1) exe を直に(パイプへ) ==="
+          cmd /c "`"$exe`" --status --text > out1.txt 2>&1"
+          Write-Host ("[" + (Get-Content out1.txt -Raw -ErrorAction SilentlyContinue) + "]")
+          Write-Host "=== (2) start "" /b /wait 経由 ==="
+          cmd /c "start `"`" /b /wait `"$exe`" --status --text > out2.txt 2>&1"
+          Write-Host ("[" + (Get-Content out2.txt -Raw -ErrorAction SilentlyContinue) + "]")
+          Write-Host "=== (3) launcher_check.bat ==="
+          cmd /c "`"$dist\launcher_check.bat`" > out3.txt 2>&1"
+          Write-Host ("終了コード " + $LASTEXITCODE)
+          Write-Host ("[" + (Get-Content out3.txt -Raw -ErrorAction SilentlyContinue) + "]")
+          Write-Host "=== (4) start 無しで直に bat の中から ==="
+          cmd /c "cd /d `"$dist`" && ExcelCsvConverter.exe --status --text > out4.txt 2>&1"
+          Write-Host ("終了コード " + $LASTEXITCODE)
+          Write-Host ("[" + (Get-Content (Join-Path $dist "out4.txt") -Raw -ErrorAction SilentlyContinue) + "]")
+
       - name: 標準出力がパイプと bat で取れる(契約 §2・§8)
         shell: powershell
         env:
