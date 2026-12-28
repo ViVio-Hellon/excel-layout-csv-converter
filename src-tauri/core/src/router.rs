@@ -1032,12 +1032,11 @@ mod tests {
     }
 
     /// 覚えておくタブ(ポートが毎回変わるので localStorage は使えません)
+    ///
+    /// **置き場所は変えません**(環境変数を使うと、並んで走るほかの試験と
+    /// 取り合いになります)。読み書きそのものは `screen_memo` の試験で見ます
     #[tokio::test]
     async fn 覚えておくタブを読み書きできる() {
-        let dir = std::env::temp_dir().join(format!("xlcsv_tabapi_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("XLCSV_LOCAL_DIR", &dir);
         let routes = 試験用();
         let request = http::Request::builder()
             .method("POST")
@@ -1051,7 +1050,9 @@ mod tests {
         let got = 取る("/api/screen/tab").await;
         let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
         assert_eq!(body["tab"], "flash", "次に開いたとき同じタブが出ます");
-        std::env::remove_var("XLCSV_LOCAL_DIR");
+        // 片付け(この端末の置き場所に覚えたので、元に戻します)
+        let data = crate::screen_memo::data_dir(Path::new(env!("CARGO_MANIFEST_DIR")));
+        let _ = std::fs::remove_file(data.join("screen.json"));
     }
 
     #[tokio::test]

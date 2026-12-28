@@ -21,13 +21,20 @@ pub const NAMES: [&str; 5] = ["convert", "tally", "plate", "flash", "settings"];
 /// はじめて開いたときのタブ(`app/static/js/tabs.js` の FIRST と同じ)
 pub const FIRST: &str = "plate";
 
-fn file(root: &Path) -> PathBuf {
-    place::local_root(root).join("data").join("screen.json")
+/// 覚える場所(`<この端末の置き場所>\data`)
+pub fn data_dir(root: &Path) -> PathBuf {
+    place::local_root(root).join("data")
 }
 
 /// 前に開いていたタブ。覚えていなければ `plate`
 pub fn tab(root: &Path) -> String {
-    let found = std::fs::read_to_string(file(root))
+    tab_at(&data_dir(root))
+}
+
+/// 覚える場所を**名指しして**読む。試験はこちらを呼びます ──
+/// 環境変数で置き場所を変えると、**並んで走るほかの試験と取り合い**になります
+pub fn tab_at(data: &Path) -> String {
+    let found = std::fs::read_to_string(data.join("screen.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .and_then(|v| v["tab"].as_str().map(str::to_string))
@@ -41,13 +48,16 @@ pub fn tab(root: &Path) -> String {
 
 /// 覚える。**知らない名前は覚えません**(返すのは覚えた字)
 pub fn remember(root: &Path, name: &str) -> String {
+    remember_at(&data_dir(root), name)
+}
+
+/// 覚える場所を名指しして覚える(試験用)
+pub fn remember_at(data: &Path, name: &str) -> String {
     if !NAMES.contains(&name) {
-        return tab(root);
+        return tab_at(data);
     }
-    let path = file(root);
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let path = data.join("screen.json");
+    let _ = std::fs::create_dir_all(data);
     let text = serde_json::json!({"tab": name}).to_string();
     // 書けなくても画面は動きます(覚えられないだけ)
     let tmp = path.with_extension("json.tmp");
@@ -65,21 +75,50 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xlcsv_memo_{}_{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // この試しの間だけ、置き場所をここにします
-        std::env::set_var("XLCSV_LOCAL_DIR", &dir);
         dir
     }
 
     #[test]
     fn 覚えて_読み直す() {
-        let _dir = 置き場所("tab");
-        let root = Path::new(".");
-        assert_eq!(tab(root), FIRST, "はじめは板集計");
-        assert_eq!(remember(root, "convert"), "convert");
-        assert_eq!(tab(root), "convert", "覚えています");
+        let data = 置き場所("tab");
+        assert_eq!(tab_at(&data), FIRST, "はじめは板集計");
+        assert_eq!(remember_at(&data, "convert"), "convert");
+        assert_eq!(tab_at(&data), "convert", "覚えています");
         // 知らない名前は受けません(古い字・いたずら)
-        assert_eq!(remember(root, "なにか"), "convert");
-        assert_eq!(tab(root), "convert");
-        std::env::remove_var("XLCSV_LOCAL_DIR");
+        assert_eq!(remember_at(&data, "なにか"), "convert");
+        assert_eq!(tab_at(&data), "convert");
+    }
+
+    /// **前の版のデータはそのまま使えます** ── 設定(`settings.json`)には
+    /// 触らず、別のファイルに覚えます
+    #[test]
+    fn 前の版の設定には触らない() {
+        let data = 置き場所("keep");
+        let settings = data.join("settings.json");
+        let before = r#"{"input_dir": "D:\\入力", "line": "LS"}"#;
+        std::fs::write(&settings, before).unwrap();
+
+        assert_eq!(
+            tab_at(&data),
+            FIRST,
+            "覚えが無ければ板集計(前の版からの続き)"
+        );
+        remember_at(&data, "tally");
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            before,
+            "設定のファイルは1バイトも変わりません"
+        );
+        assert!(data.join("screen.json").is_file(), "覚えるのは別のファイル");
+    }
+
+    #[test]
+    fn 覚える場所は設定と同じフォルダ() {
+        let root = Path::new(".");
+        assert_eq!(
+            data_dir(root),
+            place::local_root(root).join("data"),
+            "設定と同じ data フォルダ(別のファイル)"
+        );
     }
 }
