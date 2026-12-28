@@ -207,12 +207,15 @@ jobs:
           Write-Host "--- 流し.txt ---"
           Get-Content 流し.txt -Encoding 932 | Write-Host
           Get-ChildItem . | Format-Table Name, Length | Out-String | Write-Host
+          $流し = (Get-Content 流し.txt -Encoding 932 -Raw)
+          if ($流し -notmatch "終わりました") { throw "終わりの印を待てていません" }
+          if (-not (Test-Path "比べた結果.done")) { throw "終わりの印がありません" }
           if (-not (Test-Path "比べた結果.txt")) { throw "結果のファイルがありません" }
           # 結果のファイルは BOM付きUTF-8(メモ帳で読める形)です
           $結果 = (Get-Content 比べた結果.txt -Raw)
           Write-Host $結果
           if ($結果 -notmatch "いまの版:") { throw "比べた結果が書かれていません" }
-          if ($結果 -notmatch "読めた") { throw "変換のぶんが書かれていません(続きに足せていません)" }
+          if ($結果 -notmatch "ブック:") { throw "変換のぶんが書かれていません" }
           Pop-Location
 
       - name: 配るもの(フォルダまるごと)

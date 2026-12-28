@@ -10,8 +10,12 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    // exe の `--convert` / `--compare` と**同じ道**を、手元でも通せるように
-    if args.first().map(String::as_str) == Some("--compare") {
+    // exe の `--convert` / `--compare` / `--compare-books` と**同じ道**を、
+    // 手元でも通せるように
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--compare") | Some("--compare-books") | Some("--convert")
+    ) {
         let root = std::env::var("XLCSV_ROOT").unwrap_or_else(|_| ".".into());
         let code = xlcsv_core::cli::run(Path::new(&root), &args).unwrap_or(2);
         std::process::exit(code);

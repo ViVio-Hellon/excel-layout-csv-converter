@@ -506,12 +506,62 @@ pub fn convert(
     }
 }
 
+/// 変換と比べを**1回で**やる(`--compare-books`)。
+///
+/// 窓のアプリは `start /wait` でも待ってもらえないので、bat から2回
+/// 呼ぶと順番が狂います ── **1つのプロセスで最後まで**やります。
+/// 終わったら `<結果のファイル>.done` を置き、bat はそれを待ちます。
+pub fn compare_books(root: &Path, books: &Path, old_dir: &Path, new_dir: &Path, log: &Path) -> i32 {
+    let done = log.with_extension("done");
+    let _ = std::fs::remove_file(&done);
+
+    // (1) 新しい版で変換する
+    let found = crate::run::gather(std::slice::from_ref(&books.to_path_buf()));
+    let mut out = Report::default();
+    out.say(format!("ブック: {}", books.display()));
+    let code = convert(root, &found, new_dir, "", None, None);
+    out.lines_push(format!("読めたか: 終了コード {code}"));
+    out.say("");
+
+    // (2) くらべる
+    let code = compare_into(&mut out, old_dir, new_dir);
+    match out.save(log) {
+        Some(path) => println!("結果を書きました: {}", path.display()),
+        None => println!("結果を書けませんでした: {}", log.display()),
+    }
+    // **終わった印**(bat はこれを待ちます)
+    let _ = std::fs::write(&done, "おわりました\r\n");
+    code
+}
+
 /// 引数を見て、窓を出さずに済ませる仕事があればやる。
 ///
 /// 戻りが `Some(終了コード)` なら、呼ぶ側はそのまま終わります。
 pub fn run(root: &Path, args: &[String]) -> Option<i32> {
     let first = args.first().map(String::as_str)?;
     match first {
+        "--compare-books" => {
+            if args.len() < 4 {
+                println!(
+                    "使い方: ExcelCsvConverter.exe --compare-books <ブック> <いまの版> \
+                     <新しい版> [--log <結果のファイル>]"
+                );
+                return Some(2);
+            }
+            let log = args
+                .iter()
+                .position(|one| one == "--log")
+                .and_then(|at| args.get(at + 1))
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new(&args[2]).with_file_name("比べた結果.txt"));
+            Some(compare_books(
+                root,
+                Path::new(&args[1]),
+                Path::new(&args[2]),
+                Path::new(&args[3]),
+                &log,
+            ))
+        }
         "--compare" => {
             if args.len() < 3 {
                 println!(

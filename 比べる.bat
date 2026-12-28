@@ -55,6 +55,46 @@ pause
 popd
 exit /b 0
 
+rem ---- (2)(3) 変換してからくらべる(exe を1回だけ呼びます) ----------
+rem  **窓のアプリは start /wait でも待ってもらえません。**
+rem  2回に分けると順番が狂うので、exe の中で最後までやらせ、
+rem  終わりの印(比べた結果.done)が出るのを待ちます。
+:run
+echo.
+echo 変換して、くらべます … (しばらくかかります)
+if exist "%RESULT%" del "%RESULT%"
+if exist "%~dp0比べた結果.done" del "%~dp0比べた結果.done"
+if exist "新しい版" rmdir /s /q "新しい版"
+mkdir "新しい版"
+start "" "%EXE%" --compare-books "%~dp0ブック" "%~dp0いまの版" "%~dp0新しい版" --log "%RESULT%"
+
+set /a WAITED=0
+:waiting
+if exist "%~dp0比べた結果.done" goto :done
+if %WAITED% GEQ 600 goto :timeout
+ping -n 2 127.0.0.1 > nul
+set /a WAITED+=1
+goto :waiting
+
+:timeout
+echo.
+echo 10分たっても終わりませんでした。ブックの数が多いのかもしれません。
+echo 結果のファイル(%RESULT%)ができていれば、途中まで書けています。
+goto :show
+
+:done
+echo 終わりました。
+
+:show
+echo.
+echo 結果: %RESULT%
+echo   (ファイル名・行・列の名前だけです。値は書いていません)
+rem  XLCSV_NO_OPEN is set when this runs in CI; do not open notepad there.
+if not defined XLCSV_NO_OPEN if exist "%RESULT%" start "" notepad.exe "%RESULT%"
+pause
+popd
+exit /b 0
+
 rem ---- (2) 新しい版で変換する ------------------------------------------
 :run
 echo.
