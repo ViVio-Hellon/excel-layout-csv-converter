@@ -62,13 +62,14 @@ echo [1/2] 新しい版で変換します …
 if exist "%RESULT%" del "%RESULT%"
 if exist "新しい版" rmdir /s /q "新しい版"
 mkdir "新しい版"
-rem  **窓のアプリは待ってもらえません。** start /wait で終わるまで待ちます
-start "" /wait "%EXE%" --convert --books "%~dp0ブック" --out "%~dp0新しい版" --log "%RESULT%"
+rem  **窓のアプリは待ってもらえません。** start "" /b /wait で終わるまで待ちます
+rem  (/b を付けないと、窓のアプリでは待ちきれずに次へ進みます)
+start "" /b /wait "%EXE%" --convert --books "%~dp0ブック" --out "%~dp0新しい版" --log "%RESULT%"
 
 rem ---- (3) くらべて、結果をファイルに書いて、メモ帳で開く --------------
 echo.
 echo [2/2] くらべます …
-start "" /wait "%EXE%" --compare "%~dp0いまの版" "%~dp0新しい版" --log-add "%RESULT%"
+start "" /b /wait "%EXE%" --compare "%~dp0いまの版" "%~dp0新しい版" --log-add "%RESULT%"
 
 echo.
 echo 結果: %RESULT%
