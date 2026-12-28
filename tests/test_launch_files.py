@@ -25,15 +25,25 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-# 起動ファイルはこの3本だけ。役割が違うものだけを残しています:
+# 起動ファイルは、役割が違うものだけを残しています:
 #
 #   Start.vbs … 通常起動。**利用者がダブルクリックするのはこれ1つ**
 #   start.bat … 診断起動(コンソールを開いたまま経過を出す)
 #   stop.bat  … 停止
 #   比べる.bat … いまの版と新しい版の出力をくらべる(**移行のあいだだけ**。
-#                 ふだんの起動には使いません。第5段で Python を外したあと、
-#                 比べ終わったら消します ── `docs/実物のブックで比べる.md`)
-LAUNCH_FILES = ("Start.vbs", "start.bat", "stop.bat", "比べる.bat")
+#                 ふだんの起動には使いません。比べ終わったら消します
+#                 ── `docs/実物のブックで比べる.md`)
+#
+# ランチャー用の2本は**人が押すものではありません**(連携契約 v1 §8。
+# いまの Python 版ランチャーが、最後の1行を画面に出すために呼びます):
+#
+#   launcher_check.bat … --status --text(0 = 使える / 2 = 準備中 / 1 = 動いていない)
+#   launcher_stop.bat  … --stop %*(0 = 止めた / 3 = 処理中 / 1 = 失敗)
+LAUNCH_FILES = ("Start.vbs", "start.bat", "stop.bat", "比べる.bat",
+                "launcher_check.bat", "launcher_stop.bat")
+
+#: ランチャーが呼ぶもの(人の入口ではない)
+LAUNCHER_FILES = ("launcher_check.bat", "launcher_stop.bat")
 
 
 class LaunchFileTests(unittest.TestCase):
@@ -88,24 +98,50 @@ class LaunchFileTests(unittest.TestCase):
                 self.assertNotIn('cd /d "%~dp0"', text)
 
     def test_batは引数をそのまま渡す(self) -> None:
-        """`start.bat --check` / `stop.bat --force` が効くように。"""
+        """`start.bat --no-browser` / `stop.bat --force` が効くように。"""
         start = (ROOT / "start.bat").read_text(encoding="cp932")
         stop = (ROOT / "stop.bat").read_text(encoding="cp932")
-        self.assertIn("start_app.py --diagnose %*", start)
-        self.assertIn("process_manager.py %*", stop)
+        self.assertIn("--browser --console %*", start)
+        self.assertIn("--stop %*", stop)
 
     def test_vbsは本体の在り処を確かめてから起動する(self) -> None:
-        """**pythonw はコンソールを持たない** ── 無いと本当に何も起きない。"""
+        """無いまま起こすと、コンソールが出ないぶん「何も起きない」。"""
         text = (ROOT / "Start.vbs").read_text(encoding="cp932")
         self.assertIn("Option Explicit", text)
-        self.assertIn("start_app.py", text)
+        self.assertIn("ExcelCsvConverter.exe", text)
         self.assertIn("FileExists", text)
-        self.assertIn("pythonw", text)
+        self.assertIn("--browser", text)
         self.assertIn("MsgBox", text)
 
-    def test_呼ぶ先が実在する(self) -> None:
-        for name in ("start_app.py", "process_manager.py"):
-            self.assertTrue((ROOT / name).is_file(), name)
+    def test_入口はexeを呼ぶだけ(self) -> None:
+        """連携契約 v1 §2: 中身は EXE の呼び出しだけにする。
+
+        ランチャーは EXE を直接起こします(bat や vbs を挟むと標準出力が
+        届きません)。人の入口として残すこれらは、**Python を呼びません**。
+        """
+        for name in ("Start.vbs", "start.bat", "stop.bat",
+                     "launcher_check.bat", "launcher_stop.bat"):
+            text = (ROOT / name).read_text(encoding="cp932")
+            with self.subTest(name=name):
+                self.assertIn("ExcelCsvConverter.exe", text)
+                for gone in ("python", "pythonw", "start_app.py", "process_manager.py"):
+                    self.assertNotIn(gone, text, f"{name} がまだ {gone} を呼んでいます")
+
+    def test_ランチャー用はexeの終了コードを返す(self) -> None:
+        """連携契約 v1 §8: `start "" /b /wait` で待ち、pause は置かない。"""
+        for name in LAUNCHER_FILES:
+            text = (ROOT / name).read_text(encoding="cp932")
+            with self.subTest(name=name):
+                self.assertIn('start "" /b /wait', text)
+                self.assertIn("exit /b %CODE%", text)
+                stops = [l for l in text.splitlines() if l.strip().lower() == "pause"]
+                self.assertEqual(stops, [], "ランチャーは待てません(pause を置かない)")
+
+    def test_起動確認と停止の中身(self) -> None:
+        check = (ROOT / "launcher_check.bat").read_text(encoding="cp932")
+        stop = (ROOT / "launcher_stop.bat").read_text(encoding="cp932")
+        self.assertIn("--status --text", check)
+        self.assertIn("--stop %*", stop)
 
 
 class DistributionListTests(unittest.TestCase):

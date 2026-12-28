@@ -46,6 +46,10 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/plate/export", post(export_route))
         .route("/api/plate/lots", post(lots_route))
         .route("/api/plate/lots/export", post(lots_export_route))
+        // 連携契約 v1(第5段): 画面の合図・状態・覚えておくタブ
+        .route("/api/client/state", post(client_state_route))
+        .route("/api/health", get(health_route))
+        .route("/api/screen/tab", get(screen_tab_get).post(screen_tab_post))
         .fallback(proxy)
         .with_state(shared)
 }
@@ -149,6 +153,72 @@ fn pass_gate(shared: &Shared, request: &Request) -> Option<Response> {
             Some(refuse(503, "本体が答えません", &reason))
         }
     }
+}
+
+/// `/api/client/state` ── 画面の生存の合図と「保存していない設定」
+///
+/// 連携契約 v1 §6・§10: 未保存があるあいだ `--stop` は 3 を返します。
+/// ブラウザ版は、画面が全部閉じられたら自分で終わります。
+/// **錠も守りも要りません**(業務のデータは載りません)。
+async fn client_state_route(request: Request) -> Response {
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    crate::control::client_report(
+        found["page"].as_str().unwrap_or(""),
+        found["dirty"].as_bool().unwrap_or(false),
+        found["closed"].as_bool().unwrap_or(false),
+        found["hidden"].as_bool().unwrap_or(false),
+    );
+    json(serde_json::json!({"ok": true}))
+}
+
+/// `/api/health` ── 起動確認(**Rust が答えます**)
+///
+/// 連携契約 v1 §4: ランチャーは、通知の `app_id` と `pid` がここと
+/// 合っているかで「開いてよいか」を決めます。**この exe の pid** を
+/// 返さなければならないので、Python に中継しません(向こうは子の pid を
+/// 返します)。画面が見る項目(`ready`・`stage`・`job`・`screen`)は、
+/// 向こうに訊いた答えをそのまま載せます。
+async fn health_route(State(shared): State<Shared>, request: Request) -> Response {
+    let mut found = serde_json::json!({});
+    let headers = headers_of(&request);
+    if shared.bridge.phase() == Phase::Started {
+        if let Ok(reply) = shared.bridge.call("GET", "/api/health", "", headers, b"") {
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_slice::<serde_json::Value>(&reply.body)
+            {
+                found = serde_json::Value::Object(map);
+            }
+        }
+    }
+    let ready =
+        shared.bridge.phase() == Phase::Started && found["ready"].as_bool().unwrap_or(false);
+    found["app_id"] = serde_json::json!(crate::app_config::APP_ID);
+    found["display_name"] = serde_json::json!(crate::app_config::DISPLAY_NAME);
+    found["version"] = serde_json::json!(crate::app_config::VERSION);
+    found["pid"] = serde_json::json!(std::process::id()); // **この exe の pid**(契約 §4)
+    found["ready"] = serde_json::json!(ready);
+    json(found)
+}
+
+/// `/api/screen/tab` ── 前に開いていたタブ(端末に覚えます)
+///
+/// ブラウザ版の待ち受けは**ポートが毎回変わる**ので、ブラウザの
+/// `localStorage` は毎回空になります(連携契約 v1 §4)。覚えておく値は
+/// ここ(この端末の置き場所)へ移しました。
+async fn screen_tab_get(State(shared): State<Shared>) -> Response {
+    json(serde_json::json!({"ok": true, "tab": crate::screen_memo::tab(&shared.root)}))
+}
+
+async fn screen_tab_post(State(shared): State<Shared>, request: Request) -> Response {
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let tab = crate::screen_memo::remember(&shared.root, found["tab"].as_str().unwrap_or(""));
+    json(serde_json::json!({"ok": true, "tab": tab}))
 }
 
 /// `/api/flash` ── ライン速報(**Rust が答えます**。読むだけ)
@@ -849,6 +919,18 @@ pub async fn serve_on(listener: tokio::net::TcpListener, router: Router) -> std:
     axum::serve(listener, router).await
 }
 
+/// 取った口で待ち受け、`stop` が終わったら**行儀よく**閉じます
+/// (`--stop` と「画面を閉じた」で止めるため)。
+pub async fn serve_until(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    stop: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, router)
+        .with_graceful_shutdown(stop)
+        .await
+}
+
 /// 取って、待ち受けるところまで(確かめ用)。
 pub async fn serve(router: Router, port: u16) -> std::io::Result<()> {
     let bound = bind(port).await?;
@@ -913,10 +995,63 @@ mod tests {
 
     #[tokio::test]
     async fn 本体が動いていなければapiは断る() {
-        let got = 取る("/api/health").await;
+        // 中継する口(業務のデータを返すもの)は断ります
+        let got = 取る("/api/job").await;
         assert_eq!(got.status(), 503);
         let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
         assert_eq!(body["ok"], false);
+    }
+
+    /// 連携契約 v1 §4: ランチャーは `app_id` と `pid` で確かめるので、
+    /// **準備中でも答えます**(`ready` が false になるだけ)
+    #[tokio::test]
+    async fn 起動確認はこのexeのpidで答える() {
+        let got = 取る("/api/health").await;
+        assert_eq!(got.status(), 200, "準備中でも答えます");
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["app_id"], crate::app_config::APP_ID);
+        assert_eq!(body["pid"], std::process::id());
+        assert_eq!(body["ready"], false, "本体がまだなら ready は false");
+        assert_eq!(body["version"], crate::app_config::VERSION);
+    }
+
+    /// 画面の合図(連携契約 v1 §6)。**守りも錠も要りません**
+    #[tokio::test]
+    async fn 画面の合図は本体が動いていなくても受ける() {
+        let routes = 試験用();
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/api/client/state")
+            .header("Content-Type", "application/json")
+            .body(br#"{"page":"ab","dirty":false,"closed":false,"hidden":false}"#.to_vec())
+            .unwrap();
+        let got = call(&routes, request).await;
+        assert_eq!(got.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["ok"], true);
+    }
+
+    /// 覚えておくタブ(ポートが毎回変わるので localStorage は使えません)
+    #[tokio::test]
+    async fn 覚えておくタブを読み書きできる() {
+        let dir = std::env::temp_dir().join(format!("xlcsv_tabapi_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XLCSV_LOCAL_DIR", &dir);
+        let routes = 試験用();
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/api/screen/tab")
+            .header("Content-Type", "application/json")
+            .body(br#"{"tab":"flash"}"#.to_vec())
+            .unwrap();
+        let got = call(&routes, request).await;
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["tab"], "flash");
+        let got = 取る("/api/screen/tab").await;
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["tab"], "flash", "次に開いたとき同じタブが出ます");
+        std::env::remove_var("XLCSV_LOCAL_DIR");
     }
 
     #[tokio::test]

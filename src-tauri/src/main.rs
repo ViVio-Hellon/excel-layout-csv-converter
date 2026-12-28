@@ -18,18 +18,21 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use xlcsv_core::bridge::{self, Bridge};
-use xlcsv_core::place;
+use tauri::{
+    AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
+};
+use tauri_plugin_dialog::{
+    DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+};
+use xlcsv_core::bridge::{self, Bridge, Phase};
 use xlcsv_core::router as web;
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
-use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
+use xlcsv_core::{control, place};
 
 /// 窓の名前(帯にも出ます)
 const TITLE: &str = "エクセル → CSV 変換器";
@@ -45,13 +48,18 @@ fn app_url(path: &str) -> tauri::Url {
     } else {
         format!("{SCHEME}://localhost")
     };
-    format!("{base}{path}").parse().expect("宛先を組み立てられません")
+    format!("{base}{path}")
+        .parse()
+        .expect("宛先を組み立てられません")
 }
 
 fn is_app_url(url: &tauri::Url) -> bool {
     match url.scheme() {
         SCHEME => true,
-        "http" | "https" => url.host_str().map(|h| h == format!("{SCHEME}.localhost")).unwrap_or(false),
+        "http" | "https" => url
+            .host_str()
+            .map(|h| h == format!("{SCHEME}.localhost"))
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -179,6 +187,16 @@ fn chose_quit(answer: &MessageDialogResult) -> bool {
 }
 
 /// 窓の × を押した。**画面の「終了」と同じ確認を通ります**(変換中なら訊く)。
+/// 窓を出さずに答える(押す人のいない確かめで止まらないように)。
+///
+/// `XLCSV_QUIET=1`(契約確認の試験)と、ランチャー管理下のときです。
+fn quiet() -> bool {
+    control::launcher()
+        || std::env::var("XLCSV_QUIET")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+}
+
 fn confirm_close(app: AppHandle, bridge: Arc<Bridge>) {
     if CONFIRMING.swap(true, Ordering::SeqCst) {
         if let Some(window) = app.get_webview_window("main") {
@@ -209,6 +227,13 @@ fn confirm_close(app: AppHandle, bridge: Arc<Bridge>) {
                     }
                     _ => "変換中です。中止して終了しますか?".into(),
                 };
+                if quiet() {
+                    // 訊く相手がいません。**中断はしません** ── 変換中なら
+                    // そのまま動かし続けます(止めたいときは --stop --force)
+                    xlcsv_core::log::info("変換中なので窓を閉じません(訊く相手がいません)");
+                    CONFIRMING.store(false, Ordering::SeqCst);
+                    return;
+                }
                 let answer = app
                     .dialog()
                     .message(message)
@@ -263,7 +288,9 @@ fn attach_console() {
         for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             let now = GetStdHandle(which);
             // **向け先があるなら、そのまま**(ファイルや次のものへ渡っています)
-            if !now.is_null() && now != INVALID_HANDLE_VALUE && GetFileType(now) != FILE_TYPE_UNKNOWN
+            if !now.is_null()
+                && now != INVALID_HANDLE_VALUE
+                && GetFileType(now) != FILE_TYPE_UNKNOWN
             {
                 continue;
             }
@@ -283,6 +310,23 @@ fn attach_console() {
     }
 }
 
+/// 変換が走っているか(Python 側の `/api/job` に訊く)。
+///
+/// 連携契約 v1 §6: 走っているあいだ `--stop` は 3(止めない)を返します。
+/// 答えが取れないときは「走っていない」とみなします ── 取れないのは
+/// 本体がまだ起きていないときで、そのときは走っていないからです。
+fn job_running(bridge: &Arc<Bridge>) -> bool {
+    if bridge.phase() != Phase::Started {
+        return false;
+    }
+    let Ok(reply) = bridge.call("GET", "/api/job", "", Vec::new(), b"") else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&reply.body)
+        .map(|v| v["job"]["running"].as_bool().unwrap_or(false))
+        .unwrap_or(false)
+}
+
 fn main() {
     let root = app_root();
     xlcsv_core::log::start(&root);
@@ -292,34 +336,99 @@ fn main() {
         root.display()
     ));
 
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |flag: &str| args.iter().any(|one| one == flag);
+    // 連携契約 v1 §2: `--launcher-protocol 1` のときだけランチャー管理下。
+    // このとき窓もブラウザも自分では出さず、通知(JSON Lines)で伝えます
+    control::set_launcher(
+        args.iter()
+            .position(|one| one == "--launcher-protocol")
+            .and_then(|at| args.get(at + 1))
+            .map(|v| v == "1")
+            .unwrap_or(false),
+    );
+    control::set_root(&root);
+
     // **窓のアプリは、そのままでは文字が出ません。**
-    // `windows_subsystem = "windows"` で作っているので、PowerShell から
-    // 動かしても親のコンソールに繋がりません ── `--convert` や `--compare`
-    // のときだけ、親のコンソールへ繋ぎ直します(無ければ何も起きません)。
-    // **それでも結果はファイルにも書きます**(`--log`)── 文字が出ない
-    // 端末でも読めるように
+    // `windows_subsystem = "windows"` で作っているので、コンソールから
+    // 動かしても親のコンソールに繋がりません ── 文字で答える用のときだけ
+    // 繋ぎ直します。**向け先があるものは触りません**(連携契約 v1 §10:
+    // 標準出力がパイプ・ファイルなら、そのまま使う)
     #[cfg(windows)]
-    attach_console();
+    if has("--status")
+        || has("--stop")
+        || has("--version")
+        || has("--convert")
+        || has("--compare")
+        || has("--compare-books")
+        || has("--console")
+    {
+        attach_console();
+    }
+
+    if has("--version") {
+        control::out_line(&format!("{TITLE} {}", env!("CARGO_PKG_VERSION")));
+        return;
+    }
+    // 連携契約 v1 §5: 0 = 使える / 2 = 準備中 / 1 = 動いていない
+    if has("--status") {
+        let (line, code) = control::status(has("--text"));
+        control::out_line(&line);
+        std::process::exit(code);
+    }
+    // 連携契約 v1 §6: 0 = 止めた / 3 = 処理中・未保存で止めなかった / 1 = 失敗
+    if has("--stop") {
+        let (line, code) = control::stop(has("--force"));
+        control::out_line(&line);
+        std::process::exit(code);
+    }
 
     // **窓を出さずに済む仕事**(変換・出力の比べ)。実物のブックで
     // 「いまの版」と「新しい版」をくらべるために足しました
     // (`docs/実物のブックで比べる.md`)
-    let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = xlcsv_core::cli::run(&root, &args) {
         std::process::exit(code);
     }
 
     // `--browser` は窓を出しません(ブラウザで開きます)
-    if std::env::args().skip(1).any(|arg| arg == "--browser") {
-        xlcsv_core::browser::run(root);
+    if has("--browser") {
+        xlcsv_core::browser::run_with(root, &args);
+    }
+
+    // ここから下はデスクトップ版(窓)。**ポートを開きません**
+    let held = place::take_instance_lock(&root);
+    if held.is_some() {
+        control::begin(&root, "desktop");
+    } else if control::wait_ready(Duration::from_secs(10)).mode.as_deref() == Some("browser") {
+        // 連携契約 v1 §3: 別のモードが動いている
+        let text = "ブラウザ版がもう動いています。先に終わらせてください。";
+        xlcsv_core::log::warn(text);
+        control::emit_error("desktop", "already_running_other_mode", text);
+        if !control::launcher() {
+            eprintln!("{text}");
+        }
+        std::process::exit(2);
+    } else if control::launcher() {
+        // 同じモードが動いている: 動いている方の ready(reused)を出して終わる
+        std::process::exit(xlcsv_core::browser::reused("desktop"));
+    }
+    let holding = held.is_some();
+    if let Some(lock) = held {
+        Box::leak(Box::new(lock)); // 終わるまで握っておきます
     }
 
     let bridge = Bridge::new(root.clone(), bridge::new_token());
+    // 変換が走っているあいだは止めません(いまは Python 側が走らせています)
+    let asking = bridge.clone();
+    control::set_busy_probe(move || job_running(&asking));
 
     // **口は1つ**(`xlcsv-core` の Axum Router)。窓はそれを
     // **ソケットを開かずに**呼びます ── ポートの取り合いもファイアウォールの
     // 警告もありません。ブラウザ版は同じ Router を `serve()` で出します
-    let routes = web::router(web::Shared { bridge: bridge.clone(), root: root.clone() });
+    let routes = web::router(web::Shared {
+        bridge: bridge.clone(),
+        root: root.clone(),
+    });
 
     let for_close = bridge.clone();
     let for_setup = bridge.clone();
@@ -357,17 +466,14 @@ fn main() {
             }
         })
         .setup(move |app| {
-            match place::take_instance_lock(for_setup.root()) {
-                Some(lock) => {
-                    // 終わるまで握っておきます
-                    Box::leak(Box::new(lock));
-                }
-                None => {
-                    // すでに1つ動いています(窓を前に出すのは single-instance の仕事)
-                    app.handle().exit(0);
-                    return Ok(());
-                }
+            if !holding {
+                // すでに1つ動いています(窓を前に出すのは single-instance の仕事)
+                app.handle().exit(0);
+                return Ok(());
             }
+            // `--stop` で止まるとき(未保存・処理中が無いと確かめたあと): 窓を閉じて終わる
+            let handle = app.handle().clone();
+            control::set_exit_hook(move || handle.exit(0));
             let handle = app.handle().clone();
             for_setup.set_on_quit(move || handle.exit(0));
             let handle = app.handle().clone();
@@ -405,6 +511,8 @@ fn main() {
         if let RunEvent::Exit = event {
             // 標準入力を閉じて Python に終わってもらいます。終わらなければ止めます
             for_exit.shutdown(Duration::from_secs(8));
+            control::finish();
+            xlcsv_core::log::info("終了しました");
         }
     });
 }

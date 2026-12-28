@@ -95,6 +95,7 @@ jobs:
             Copy-Item $name $dist -Recurse
           }
           foreach ($name in @("Start.vbs", "start.bat", "stop.bat", "比べる.bat",
+                              "launcher_check.bat", "launcher_stop.bat",
                               "start_app.py", "bridge.py", "server.py",
                               "boot_server.py", "convert.py", "launch_guard.py",
                               "process_manager.py", "README.md",
@@ -217,6 +218,21 @@ jobs:
           if ($結果 -notmatch "いまの版:") { throw "比べた結果が書かれていません" }
           if ($結果 -notmatch "ブック:") { throw "変換のぶんが書かれていません" }
           Pop-Location
+
+      # 連携契約 v1 §9 の確かめ(見本 all-lines-graph-analysis と同じ形)。
+      # -Modes は省きます(既定で desktop と browser の両方。powershell -File
+      # では desktop,browser が配列になりません)
+      - name: 標準出力がパイプと bat で取れる(契約 §2・§8)
+        shell: powershell
+        env:
+          XLCSV_QUIET: "1"
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File contract/stdout_probe.ps1 -Dir dist/ExcelCsvConverter-windows-${{ env.VERSION }}
+
+      - name: 連携契約 v1 の確認(デスクトップ版・ブラウザ版、-Strict)
+        shell: powershell
+        env:
+          XLCSV_QUIET: "1"
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File contract/contract_check.ps1 -Exe dist/ExcelCsvConverter-windows-${{ env.VERSION }}/ExcelCsvConverter.exe -AppId nlm.excel-csv-converter -Strict
 
       - name: 配るもの(フォルダまるごと)
         uses: actions/upload-artifact@v4

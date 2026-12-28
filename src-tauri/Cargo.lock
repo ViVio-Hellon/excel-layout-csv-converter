@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "excel-csv-converter-desktop"
-version = "1.26.0"
+version = "1.27.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -5093,7 +5093,7 @@ dependencies = [
 
 [[package]]
 name = "xlcsv-core"
-version = "1.26.0"
+version = "1.27.0"
 dependencies = [
  "axum",
  "bytes",

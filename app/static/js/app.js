@@ -7,6 +7,7 @@
   2枚目の画面で設定を読んだり、変換を始められたりしないようにするためです。
 */
 import { api, reason } from "./api.js";
+import * as clientState from "./client_state.js";
 import * as desktop from "./desktop.js";
 import { markClosed, startHeartbeat } from "./health.js";
 import * as screen from "./screen.js";
@@ -38,8 +39,12 @@ async function boot() {
   // ので、先に呼ぶと**誰も聞いていないうちに知らせが飛びます** ── 板集計を
   // はじめに出すようにしたとき、タブを一度も押さないとラインの一覧も期間も
   // 空のままになりました(`views/plate.js` がその知らせで読み込むため)
-  tabs.wire();
+  await tabs.wire();
   startHeartbeat();
+  // 連携契約 v1 §6: いま止めてよいかをサーバーへ知らせます
+  // (保存していない設定があるあいだ、`--stop` は 3 を返します)
+  clientState.watchUnsaved(settings.hasUnsaved);
+  clientState.start();
 }
 
 function wireShell() {

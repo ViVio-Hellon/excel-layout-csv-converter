@@ -20,11 +20,14 @@
 //!
 //! どちらも同じ `router()` を通るので、**処理を2通り持ちません**。
 
+pub mod app_config;
 pub mod assets;
 pub mod bridge;
 pub mod browser;
 pub mod check;
 pub mod cli;
+pub mod control;
+
 pub mod flash;
 pub mod html;
 pub mod log;
@@ -38,6 +41,7 @@ pub mod plate_source;
 pub mod report_db;
 pub mod router;
 pub mod run;
+pub mod screen_memo;
 pub mod settings;
 pub mod tally;
 pub mod tally_csv;

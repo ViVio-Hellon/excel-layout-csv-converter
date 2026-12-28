@@ -11,7 +11,26 @@ const FIELDS = ["input_dir", "output_dir", "line", "ref_dir", "stop_csv",
                 "plate_dir", "report_db", "flash_dir", "log_dir"];
 const $ = (id) => document.getElementById(id);
 
+/** 最後に読んだ・保存した中身。**これと違えば「保存していない」** */
+let saved = {};
+
+/**
+ * 保存していない設定があるか(連携契約 v1 §6)。
+ *
+ * **開いただけの画面は数えません** ── 読み込んだ値と見比べるので、
+ * 何も打たなければ違いは出ません(見本 §10: 開いただけを未保存と
+ * 数えると `--stop` が必ず 3 になる)。
+ */
+export function hasUnsaved() {
+  return FIELDS.some((key) => {
+    const box = $(key);
+    return box && (box.value || "") !== (saved[key] || "");
+  });
+}
+
 function show(data) {
+  saved = {};
+  FIELDS.forEach((key) => { saved[key] = (data.settings && data.settings[key]) || ""; });
   FIELDS.forEach((key) => {
     if (document.activeElement !== $(key)) {
       $(key).value = (data.settings && data.settings[key]) || "";
