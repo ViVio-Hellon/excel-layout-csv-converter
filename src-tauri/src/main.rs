@@ -264,49 +264,25 @@ fn exit_soon(app: AppHandle) {
     });
 }
 
-/// 親のコンソールへ繋ぎ直す(`cmd` / PowerShell から動かしたとき)。
+/// コンソールから起こされたとき(`start.bat`・`--status`)は、そのコンソールへ
+/// 書けるようにする。
 ///
-/// **すでに向け先があるものは触りません。** `> ファイル` や `| 次のもの` で
-/// 受け取るつもりの出力を、こちらがコンソールへ向け直してしまうと、
-/// ファイルが空になります(Actions で実際にそうなりました)。
+/// **向け先があるときは呼びません。** `AttachConsole` は、ファイルや
+/// パイプへ向けてあった標準出力を**そのコンソールへ付け替えてしまいます**
+/// ── `exe --status > ファイル` が空になり、ランチャーにも ready が
+/// 届かなくなります(連携契約 v1 §10。Actions で実際に空になりました)。
 #[cfg(windows)]
 fn attach_console() {
-    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileA, GetFileType, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN,
-        OPEN_EXISTING,
-    };
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
-        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
-        STD_OUTPUT_HANDLE,
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
     };
-
     unsafe {
-        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
-            return; // コンソールから動かしていない(窓から開いた)
+        let now = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !now.is_null() && now != INVALID_HANDLE_VALUE {
+            return; // すでに向け先がある(ファイル・パイプ・コンソール)
         }
-        for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
-            let now = GetStdHandle(which);
-            // **向け先があるなら、そのまま**(ファイルや次のものへ渡っています)
-            if !now.is_null()
-                && now != INVALID_HANDLE_VALUE
-                && GetFileType(now) != FILE_TYPE_UNKNOWN
-            {
-                continue;
-            }
-            let console = CreateFileA(
-                c"CONOUT$".as_ptr() as *const u8,
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            );
-            if console != INVALID_HANDLE_VALUE {
-                SetStdHandle(which, console);
-            }
-        }
+        AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 
