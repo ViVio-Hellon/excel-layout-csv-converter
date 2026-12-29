@@ -8,14 +8,16 @@
 |---|---|
 | **デスクトップ版** | `ExcelCsvConverter.exe` ── 窓で動きます。**ポートを使いません**([docs/デスクトップ版.md](docs/デスクトップ版.md)) |
 | 画面から(ブラウザ版) | `Start.vbs` を実行 ── ドラッグで放り込み、進捗を見ながら変換 |
-| コマンドから | `python convert.py <ファイル or フォルダ> ... --out <出力先>` |
+| コマンドから | `ExcelCsvConverter.exe --convert --books <フォルダ> --out <出力先>` |
+
+**Python は要りません**(1.28.0 で外しました)。画面も変換も機側データ集計も
+設定も、この exe の中に入っています。
 
 デスクトップ版とブラウザ版は**同時に動きません**。後から開いたほうが
 自分で止まります(先に動いているほうには手を出しません)。
 
-入れ方は2通りあります ── **ソースZIP + exe** でも、**配布フォルダ1つ**でも
-同じものです。守ることは1つだけで、**ZIP と exe を同じときに取る**こと
-(食い違うと画面の帯が「中身が古いままです」と言います)。くわしくは
+入れ方は、Actions の成果物の**フォルダをまるごと置く**だけです
+(`ExcelCsvConverter.exe` と `config` と入口・手引き)。くわしくは
 [docs/デスクトップ版.md](docs/デスクトップ版.md)。
 
 ## 画面から使う
@@ -45,7 +47,7 @@ stop.bat    バックエンドの停止
   1台で決めた設定は**配布設定**で配れます
 - **ドラッグで放り込め**ます。フォルダごとでも構いません
 - **一度に100本まで**。進捗バーに何本目か・あとどれくらいかが出ます
-- **ダウンロードはしません。** 出力先フォルダへ、この端末のPythonが直接書きます
+- **ダウンロードはしません。** 出力先フォルダへ、この端末の exe が直接書きます
 
 ### 画面は1枚しか開けません
 
@@ -60,52 +62,42 @@ stop.bat    バックエンドの停止
 | **再読込** | 断りません(同じタブは持ち主のまま) |
 | 閉じて開き直す | 開けます(10秒ほどで空きます) |
 
-止め方は3段です。プロセス(`launch_guard.py`)、サーバ(`converter/screen_lock.py`)、
-ブラウザ(`app/static/js/screen.js`)。**どれか1つでは足りません** ── 複製した
-タブはブラウザ側でしか見分けられず、別のブラウザはサーバ側でしか止められない
-からです。
-
-くわしくは [docs/運用.md](docs/運用.md)。
+止め方は3段です。プロセス(`core/src/place.rs` の錠)、サーバー
+(`core/src/screen_lock.rs`)、ブラウザ(`app/static/js/screen.js`)。
+**どれか1つでは足りません** ── 複製したタブはブラウザ側でしか見分けられず、
+別のブラウザはサーバー側でしか止められないからです。
 
 ## コマンドから使う
 
-```bash
-# フォルダごと
-python convert.py 2026.08 --out C:\出力
+窓を出さずに、exe だけで変換できます(**Python も Rust も要りません**)。
 
-# ファイルを名指し、入れる先のラインを指定
-python convert.py a.xlsx b.xlsx --out out --line LS
+```bat
+rem フォルダごと変換する
+ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力
 
-# 書かずに、読めるか・数が合うかだけ見る
-python convert.py 2026.08 --check
+rem 入れる先のラインを決める(シートの呼び名から当てないとき)
+ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力 --line 機側
 
-# 機側データ集計(VBAと同じ転記)も1本のCSVに出す
-python convert.py 2026.08 --out out --tally
+rem 停止の「内訳」名をCSVから引く(メモ帳で直せる。マスタより先に読みます)
+ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力 ^
+    --stop-csv \\サーバ\共有\停止内訳.csv
 
-# 停止の「内訳」名を出す(参照用マスタの置き場所)
-python convert.py 2026.08 --out out --ref \\サーバ\共有\参照用マスタ
-
-# 停止の「内訳」名をCSVで持つ(メモ帳で直せる。マスタより先に読みます)
-python convert.py 2026.08 --out out --stop-csv \\サーバ\共有\停止内訳.csv
-
-# 機側データ集計で読める相手かどうかを先に見る(停止3枠なのに読めないものを探す)
-python scripts/ブックを点検.py 2026.08
-
-# 変換は1日・1ラインごとに5本出します(4本は日報管理ツールと同じ、
-#   5本目 機側データ集計_<ライン>_<日付>.csv は集計の材料)
-#   → あとで日付フォルダを集計に入れても、ブックから集計したのと同じ結果
-
-# 機側以外のシート(ほかのライン)も集計に入れる ── **VBAは機側だけ見ます**
-python convert.py 2026.08 --out out --tally --any-sheet
-#   → 機側データ集計_LS_2026.08.23-2026.08.27.csv / 機側データ集計_HVC_….csv
-#     (ラインごとに1本。機側には板に無い欄があるので分けます)
+rem いまの版と新しい版の出力をくらべる(docs/実物のブックで比べる.md)
+ExcelCsvConverter.exe --compare D:\比べる\いまの版 D:\比べる\新しい版 ^
+    --log D:\比べる\比べた結果.txt
 ```
 
-| 返り値 | 意味 |
-|---|---|
-| 0 | 全部読めて、数も合った |
-| 1 | 読めなかったファイルがある |
-| 2 | 読めたが、**数がシートと合わない**(書いてはある) |
+> **窓のアプリなので、終わるのを待ちません。** `--log` を付けると結果が
+> ファイルに残ります。変換と比べを1回で済ませる `--compare-books` なら、
+> 終わりの印(`比べた結果.done`)が出ます ──
+> [docs/実物のブックで比べる.md](docs/実物のブックで比べる.md)。
+
+ランチャーから使うとき(連携契約 v1):
+
+```bat
+ExcelCsvConverter.exe --status [--text]   0 = 使える / 2 = 準備中 / 1 = 動いていない
+ExcelCsvConverter.exe --stop [--force]    0 = 止めた / 3 = 処理中・未保存 / 1 = 失敗
+```
 
 ## 何が出るか
 
@@ -122,11 +114,10 @@ python convert.py 2026.08 --out out --tally --any-sheet
 
 BOM付き UTF-8 なので、Windows の Excel でそのまま開けます。
 
-> **4本は写し(`vendor/`)の版 v3.96.0 の決まりで作ります。** 日報管理ツールは
-> v4.44.14 から、分類1・内訳番号99 を管理ロスから外して「その他停止」に数え、
-> `集計_` に「その他(分)」の欄を足しました。この変換器の `集計_` には
-> その欄が無く、99 は**管理ロス設備停止(分)に入ります**(停止合計・稼働率は
-> 同じ)。そろえるには写しの採り直しが要ります(VENDOR.md)。
+> **4本は共通部品 `nippou-core`(日報 4.54.5)の決まりで作ります。**
+> 分類1・内訳番号99 は「その他」に数え、`集計_` には「その他(分)」の欄が
+> あります(1.25.0 から)。前の版との違いは
+> [docs/実物のブックで比べる.md](docs/実物のブックで比べる.md) にあります。
 > 停止内訳CSVの `1,99,,`(名前の空の 99)は日報管理ツールの決まりどおり
 > 正しい行として扱い、直せとは言いません(1.11.1)。
 
@@ -234,73 +225,71 @@ xlsx → 日報の明細 → 保存 → 集計を作り直す → CSV
 
 ## 要るもの
 
-**Python 3.11 以上だけ。追加ライブラリはありません** ── 画面のほうも同じです
-(`http.server` / `zipfile` / `xml.etree` / `csv` / `sqlite3`)。現場のPCへ
-配るものなので、入れるものが増えるほど「動かない」理由が増えます。
+**何も要りません。** 配る端末に Python も Rust も入れません ──
+`ExcelCsvConverter.exe` 1つで動きます(1.28.0)。
+
+作るときだけ Rust が要ります(`cargo build --release`。ふだんは Actions が
+作ります ── [.github/workflows/デスクトップ版をつくる.yml](.github/workflows/デスクトップ版をつくる.yml))。
 
 ## テスト
 
 ```bash
-python -m unittest discover -s tests -t . -q
+cd src-tauri
+cargo test -p xlcsv-core            # 口・業務の処理(161件)
+cargo test -p xlcsv-core --test golden   # **正解データ**と1バイト比べ
 ```
 
-画面と起動基盤のぶんも同じところで走ります ── 2枚目を断ること、
-再読込は断らないこと、100本の上限、進捗、中止、多重起動の判定、
-起動ファイルの文字コードまで(`tests/` の一覧は [docs/設計.md](docs/設計.md) §8)。
+Windows の Actions では、さらに次を毎回通します。
+
+| | |
+|---|---|
+| 窓も含めた試験 | `cargo test --workspace` |
+| 連携契約 v1 の確認 | `contract/contract_check.ps1 -Strict`(23項目) |
+| 標準出力の確認 | `contract/stdout_probe.ps1` |
+| **画面を押して通す** | `contract/画面を押す.js`(設定の保存 → 取り込み先の選択 → 変換 → 機側データ集計 → 配布設定 → 診断) |
+| 手順どおりに動かす | `--convert` / `--compare` / `比べる.bat` |
 
 **実物のブックは置いていません** ── 作業者名も納入先も実名なので
-(`.gitignore`)。テストは同じ座標へ同じ形の値を置いたブックを自分で
-組み立てます(`tests/_fixture.py`)。
+(`.gitignore`)。試験が読むのは、同じ座標へ同じ形の値を置いた**作り物の
+ブック**です(`tests/golden/`。[はじめに読む.md](tests/golden/はじめに読む.md))。
 
 ## 中身
 
-起動の仕組みと業務機能を分けています(社内「汎用Webアプリ作成 基盤仕様書」
-2.5)。構成は同じ作りの `python-web-tools`(梱包資材総合ツール)にそろえて
-あります ── 起動・停止・監視の作法を覚え直さずに済むようにするためです。
-
 ```
-Start.vbs / start.bat / stop.bat   利用者の入口(通常 / 診断 / 停止)
-start_app.py            起動の開始点。環境を整え、起動してよいかを決める
-launch_guard.py         多重起動の判定(応答で確かめる)
-boot_server.py          まず待機画面を出し、本体へ引き継ぐ
-server.py               待ち受けと、受け渡しの形(Request / Response)
-process_manager.py      対象のアプリだけを安全に止める
-convert.py              コマンド版の入口
-requirements.txt        **何も要りません**(そう書き残してあります)
-
-app/                    画面層だけ
-  __init__.py           組み立てと守り(Host・オリジン・合言葉・画面の占有)
-  shell.py              外枠(base.html)に渡す値
-  routes/               health / screen / settings / input / job
-  templates/            base.html + index.html
-  static/css/           tokens / base / layout / components
-  static/js/            api / screen / health / toast / busy / progress / views
-
-converter/              業務と基盤
-  app_config.py         アプリ固有値(ID・ポート・上限・ローカル領域)
-  user_settings.py      設定部(入力元・出力先・ライン・参照用マスタ・停止内訳CSV)
-  stop_reasons.py       停止内訳(記号→内訳名)。**出どころ2つのどちらを読んだか言う**
-  cells.py              xlsx のセル(**ふりがなを値に混ぜない**)
-  books.py              ブックの全シート(集計が使う)
-  screen_lock.py        **画面を1枚に絞る**
-  jobs.py               変換の実行・進捗・中止
-  intake.py             ドラッグで受け取ったブックの置き場所
-  idle_exit.py          画面が居なくなったら終わる
-  boot_screen.py        起動待機画面の骨格
-  logging_utils.py      ログ(launcher.log / app.log)
-  run.py                xlsx → CSV の道すじ
-  check.py              シート自身の合計との突き合わせ(純粋)
-  totals.py             シートの合計欄(**空欄と0を区別して**拾う)
-  workday.py            作業日の書き方をそろえる(直したことは出す)
-
-vendor/                 日報管理ツールの写し。**ここは直しません**
+ExcelCsvConverter.exe   これ1つ。窓・ブラウザ版・変換・集計・画面・設定
+Start.vbs / start.bat / stop.bat        利用者の入口(通常 / 診断 / 停止)
+launcher_check.bat / launcher_stop.bat  ランチャー用(連携契約 v1 §8)
+比べる.bat              いまの版と新しい版の出力をくらべる
 config/app.json         アプリごとに決める値(ここだけ直せば配れます)
-docs/設計.md            作りの説明
-docs/はじめに読む_起動と使い方.md   現場向けの手順
-docs/変更履歴.md        版ごとに何が変わったか
-docs/座標表.md          どのセルがどの欄か(コードから起こす)
-scripts/座標表を出す.py  ↑ を書き直す
-tests/
+
+src-tauri/
+  src/main.rs           窓(Tauri)。**OS の仕事だけ**
+  core/src/
+    router.rs           口を1つにまとめる(画面も API も)
+    guard.rs            守り(Host・オリジン・合言葉・画面の占有)
+    shell.rs            画面の骨(app/templates を畳み込み)+ 起動待機画面
+    screen_lock.rs      **画面を1枚に絞る**
+    control.rs          連携契約 v1(通知・--status・--stop・画面の合図)
+    browser.rs          ブラウザ版(ポート0で待ち受け)
+    jobs.rs             変換・機側データ集計の実行(進捗・中止)
+    intake.rs           ドラッグで受け取ったブックの置き場所
+    settings.rs         設定部(読み書き・確かめ)
+    distribution.rs     配布設定(書き出す・読み込み直す・消す)
+    stop_reasons.rs     停止内訳(CSV と 伝送用ファイル。どちらを読んだか言う)
+    access.rs           Access(.accdb)を読む ── cscript → VBScript → ADODB → ACE
+    run.rs              xlsx → CSV の道すじ(共通部品 nippou-core を使う)
+    tally.rs            機側データ集計(VBAと同じ転記)
+    check.rs / totals.rs / workday.rs   検算・シートの合計欄・作業日の直し
+    plate_*.rs          板集計(読み取り・グラフ・紙・ロット)
+    flash.rs            ライン速報
+    log.rs / place.rs   記録と置き場所
+  core/tests/golden.rs  **正解データ**で毎回確かめる
+
+app/templates/          base.html + index.html(exe に畳み込みます)
+app/static/             css / js(同上)
+contract/               連携契約の確認・画面を押す試験
+docs/                   手引きと設計・変更履歴
+tests/golden/           正解データ(作り物のブックと、前の版・今の版のCSV)
 ```
 
 書くもの(ログ・キャッシュ・設定・受け取ったブック)は**すべて
