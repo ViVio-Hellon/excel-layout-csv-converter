@@ -222,6 +222,20 @@ jobs:
           XLCSV_QUIET: "1"
         run: powershell -NoProfile -ExecutionPolicy Bypass -File contract/contract_check.ps1 -Exe dist/ExcelCsvConverter-windows-${{ env.VERSION }}/ExcelCsvConverter.exe -AppId nlm.excel-csv-converter -Strict
 
+      # **画面を押して動かす**(変換・機側データ集計・設定の保存・
+      # 取り込み先の選択・配布設定・診断)。実物のブックは使いません
+      - name: 画面を押して通す
+        shell: pwsh
+        env:
+          XLCSV_QUIET: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm --silent init -y | Out-Null
+          npm --silent install playwright@1 | Out-Null
+          npx --yes playwright install --with-deps chromium
+          $exe = (Resolve-Path "dist/ExcelCsvConverter-windows-$env:VERSION/ExcelCsvConverter.exe").Path
+          node contract/画面を押す.js $exe
+
       - name: 配るもの(フォルダまるごと)
         uses: actions/upload-artifact@v4
         with:

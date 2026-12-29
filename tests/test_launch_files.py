@@ -137,6 +137,24 @@ class LaunchFileTests(unittest.TestCase):
                 stops = [l for l in text.splitlines() if l.strip().lower() == "pause"]
                 self.assertEqual(stops, [], "ランチャーは待てません(pause を置かない)")
 
+    def test_停止は3のとき訊く(self) -> None:
+        """ほかのツールと操作をそろえる(3 → 理由 →「強制終了しますか」)。
+
+        **既定は N**、キーを押せないときは訊かずに 3 を返します
+        (`choice` は標準入力が無いと 255 を返して待ちません)。
+        ランチャー用は `XLCSV_NO_ASK=1` ではじめから訊きません。
+        """
+        stop = (ROOT / "stop.bat").read_text(encoding="cp932")
+        self.assertIn('if not "%CODE%"=="3" goto :done', stop)
+        self.assertIn("choice /C YN /N /D N /T 30", stop, "既定は N・待ちすぎない")
+        self.assertIn('if "%ASKED%"=="255" goto :done', stop, "キーが無ければ訊かない")
+        self.assertIn("--stop --force", stop)
+        self.assertIn("if defined XLCSV_NO_ASK goto :done", stop)
+
+        launcher = (ROOT / "launcher_stop.bat").read_text(encoding="cp932")
+        self.assertIn('set "XLCSV_NO_ASK=1"', launcher, "ランチャーには訊かない")
+        self.assertNotIn("choice", launcher)
+
     def test_起動確認と停止の中身(self) -> None:
         check = (ROOT / "launcher_check.bat").read_text(encoding="cp932")
         stop = (ROOT / "launcher_stop.bat").read_text(encoding="cp932")

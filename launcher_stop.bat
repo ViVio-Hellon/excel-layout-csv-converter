@@ -20,6 +20,8 @@ if not exist "%EXE%" (
     popd
     exit /b 1
 )
+rem  **u‚«‚Ü‚¹‚ñ**(ƒ‰ƒ“ƒ`ƒƒ[‚Í“š‚¦‚ç‚ê‚Ü‚¹‚ñ)Bstop.bat ‚Æ‚Í‚±‚±‚ªˆá‚¢‚Ü‚·
+set "XLCSV_NO_ASK=1"
 start "" /b /wait "%EXE%" --stop %*
 set "CODE=%errorlevel%"
 popd
