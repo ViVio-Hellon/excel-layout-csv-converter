@@ -1,12 +1,12 @@
 //! 口を1つにまとめる ── **Axum の Router**
 //!
-//! 第0段では、`/static/` だけを exe の中から出し、残りは Python へ中継します
-//! (画面の `/` は版の帯と合言葉を差し込むので、まだ Python 側)。段を追って
-//! `/api/…` をこちらへ移していきます ── **画面と口の形は変えません**。
+//! 画面(`/`・`/static/`)も、業務の口(`/api/…`)も**全部ここ**です
+//! (1.28.0 で Python を外しました)。窓は**ソケットを開かずに**この
+//! Router を呼び、ブラウザ版は同じ Router を 127.0.0.1 に載せます ──
+//! **口は1つ**で、2通りの道を持ちません。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -15,47 +15,51 @@ use axum::routing::{get, post};
 use axum::Router;
 use tower::ServiceExt;
 
-use crate::bridge::{self, Bridge, Phase};
 use crate::{
-    assets, flash, pages, place, plate_graph, plate_lot, plate_out, plate_paper, plate_source,
-    report_db, settings,
+    assets, flash, place, plate_graph, plate_lot, plate_out, plate_paper, plate_source, report_db,
+    settings,
 };
 
-/// 画面(`/`)を待つ上限。これを過ぎたら「起動しています」を出して、
-/// 画面側に読み直してもらいます
-const PAGE_WAIT: Duration = Duration::from_millis(400);
+/// 本文を受け取る上限(大きなブックを丸ごと受けます)
+pub const MAX_BODY: usize = 64 * 1024 * 1024;
 
-/// 画面以外(API・ファイル)が準備を待つ上限
-const CALL_WAIT: Duration = Duration::from_secs(120);
+/// 本文が大きすぎたときの言い方
+pub const TOO_LARGE_MESSAGE: &str = "1回に送れる大きさを超えました";
 
 #[derive(Clone)]
 pub struct Shared {
-    pub bridge: Arc<Bridge>,
     /// ツールの置き場所(記録の在りかを案内するため)
     pub root: PathBuf,
     /// 使ってよい画面は1枚(守りは **Rust 側ただ1つ**)
     pub lock: Arc<crate::screen_lock::ScreenLock>,
+    /// 起動ごとの合言葉。**画面の HTML に入ります**
+    token: Arc<String>,
 }
 
 impl Shared {
-    pub fn new(bridge: Arc<Bridge>, root: PathBuf) -> Shared {
+    pub fn new(root: PathBuf) -> Shared {
+        Shared::with_token(root, crate::token::new())
+    }
+
+    /// 合言葉を決めて作る(試験はこちら)
+    pub fn with_token(root: PathBuf, token: String) -> Shared {
         Shared {
-            bridge,
             root,
             lock: Arc::new(crate::screen_lock::ScreenLock::default()),
+            token: Arc::new(token),
         }
     }
 
-    /// 起動ごとの合言葉(本体へ渡しているものと同じ)
+    /// 起動ごとの合言葉
     pub fn token(&self) -> String {
-        self.bridge.token().to_string()
+        self.token.as_ref().clone()
     }
 }
 
 pub fn router(shared: Shared) -> Router {
     Router::new()
         .route("/static/{*path}", get(static_file))
-        // ここから下は **Rust が答える口**(第1段)。残りは Python へ中継します
+        // ここから下が業務の口(**ぜんぶ Rust**)
         .route("/api/flash", get(flash_route))
         .route("/api/plate", get(plate_route))
         .route("/api/plate/paper", post(plate_paper_route))
@@ -89,15 +93,14 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/screen/claim", post(screen_claim_route))
         .route("/api/screen/release", post(screen_release_route))
         .route("/api/alive", post(alive_route))
-        .fallback(proxy)
+        .fallback(missing)
         .with_state(shared)
 }
 
 /// 守り(合言葉・画面の錠・心拍)。**口ごとに、答える前に見ます。**
 ///
 /// 1.28.0 から **Rust 側ただ1つ**です(それまでは Python 側の `/api/gate`
-/// を通していました)。本体(Python)はこの exe からしか呼ばれないので、
-/// 向こうの守りは二重になります ── `XLCSV_FRONT_GUARD=1` で外します。
+/// を通していました)。
 fn gate(shared: &Shared, request: &Request) -> Option<Response> {
     let path = request.uri().path().to_string();
     let head = |name: &str| {
@@ -108,7 +111,7 @@ fn gate(shared: &Shared, request: &Request) -> Option<Response> {
             .unwrap_or("")
             .to_string()
     };
-    // 合言葉は見出しか、`?t=` でも受けます(Python 側と同じ)
+    // 合言葉は見出しか、`?t=` でも受けます(前の版と同じ)
     let from_query = request
         .uri()
         .query()
@@ -153,16 +156,12 @@ async fn index_route(State(shared): State<Shared>, request: Request) -> Response
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
-    let token = shared.token();
-    match shared.bridge.phase() {
-        Phase::Started => html(
-            200,
-            crate::shell::render("index.html", &shared.root, &token),
-        ),
-        // 本体がまだなら待たせます(切り替えは待機画面が `/api/health` で見ます)
-        Phase::Starting => html(200, crate::shell::booting(&shared.root, &token)),
-        _ => html(503, failure_page(&shared)),
-    }
+    // 1.28.0 から**待つ相手がいません**(業務の処理はこの exe の中)。
+    // 待機画面は残してあります ── 起動の途中で開かれたときのためです
+    html(
+        200,
+        crate::shell::render("index.html", &shared.root, &shared.token()),
+    )
 }
 
 /// タブのアイコン。**ブラウザは `data:` を埋めても取りに来ることがあります**
@@ -185,7 +184,7 @@ async fn screen_claim_route(State(shared): State<Shared>, request: Request) -> R
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -233,7 +232,7 @@ async fn alive_route(State(shared): State<Shared>, request: Request) -> Response
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -248,8 +247,17 @@ async fn alive_route(State(shared): State<Shared>, request: Request) -> Response
     json(serde_json::json!({
         "ok": true,
         "screen_ok": shared.lock.beat(&screen),
-        "ready": shared.bridge.phase() == Phase::Started,
+        // 業務の処理はこの exe の中にあります(待つ相手がいません)
+        "ready": true,
     }))
+}
+
+/// 知らない道。**中継はもうありません**(1.28.0 で Python を外しました)
+async fn missing(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    refuse(404, "そのURLはありません", request.uri().path())
 }
 
 fn plain(status: u16, kind: &str, body: Vec<u8>) -> Response {
@@ -261,7 +269,7 @@ fn plain(status: u16, kind: &str, body: Vec<u8>) -> Response {
         .expect("応答を組み立てられません")
 }
 
-/// Python 側(`converter/wire.py` の `json_response`)と同じ形で返します
+/// 前の版(`converter/wire.py` の `json_response`)と同じ形で返します
 fn json(payload: serde_json::Value) -> Response {
     plain(
         200,
@@ -274,7 +282,7 @@ fn html(status: u16, body: String) -> Response {
     plain(status, "text/html; charset=utf-8", body.into_bytes())
 }
 
-/// 断りは**理由を必ず添えます**(Python 側 `converter/wire.py` の `refuse` と同じ形)
+/// 断りは**理由を必ず添えます**(前の版の `refuse` と同じ形)
 fn refuse(status: u16, reason: &str, detail: &str) -> Response {
     let body = serde_json::json!({"ok": false, "reason": reason, "detail": detail});
     plain(
@@ -282,42 +290,6 @@ fn refuse(status: u16, reason: &str, detail: &str) -> Response {
         "application/json; charset=utf-8",
         serde_json::to_vec(&body).expect("断りを組み立てられません"),
     )
-}
-
-/// 画面から来た見出し(`Host` は入れ直します ── Python 側が見ます)
-fn headers_of(request: &Request) -> Vec<(String, String)> {
-    let host = request.uri().host().unwrap_or("app.localhost").to_string();
-    let mut headers: Vec<(String, String)> = request
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
-        .collect();
-    headers.push(("Host".into(), host));
-    headers
-}
-
-/// 本体(Python)の支度ができているか。できていなければ**断りを返します**
-fn not_ready(shared: &Shared, wants_page: bool) -> Option<Response> {
-    let bridge = shared.bridge.as_ref();
-    if bridge.phase() == Phase::Starting {
-        let limit = if wants_page { PAGE_WAIT } else { CALL_WAIT };
-        if !bridge.wait_started(limit) && bridge.phase() == Phase::Starting {
-            return Some(html(200, pages::starting()));
-        }
-    }
-    if bridge.phase() != Phase::Started {
-        return Some(if wants_page {
-            html(503, failure_page(shared))
-        } else {
-            refuse(
-                503,
-                "本体が動いていません",
-                "このツールを開き直してください",
-            )
-        });
-    }
-    None
 }
 
 /// `/api/client/state` ── 画面の生存の合図と「保存していない設定」
@@ -329,7 +301,7 @@ async fn client_state_route(State(shared): State<Shared>, request: Request) -> R
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -345,27 +317,25 @@ async fn client_state_route(State(shared): State<Shared>, request: Request) -> R
 /// `/api/health` ── 起動確認(**Rust が答えます**)
 ///
 /// 連携契約 v1 §4: ランチャーは、通知の `app_id` と `pid` がここと
-/// 合っているかで「開いてよいか」を決めます。**この exe の pid** を
-/// 返さなければならないので、Python に中継しません(向こうは子の pid を
-/// 返します)。画面が見る項目(`ready`・`stage`・`job`・`screen`)は、
-/// 向こうに訊いた答えをそのまま載せます。
+/// 合っているかで「開いてよいか」を決めます。**この exe の pid** を返します。
 async fn health_route(State(shared): State<Shared>, request: Request) -> Response {
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
-    let mut found = serde_json::json!({});
-    let headers = headers_of(&request);
-    if shared.bridge.phase() == Phase::Started {
-        if let Ok(reply) = shared.bridge.call("GET", "/api/health", "", headers, b"") {
-            if let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_slice::<serde_json::Value>(&reply.body)
-            {
-                found = serde_json::Value::Object(map);
-            }
-        }
-    }
-    let ready =
-        shared.bridge.phase() == Phase::Started && found["ready"].as_bool().unwrap_or(false);
+    let runner = crate::jobs::runner();
+    let mut found = serde_json::json!({
+        "port": 0,
+        "stage": "起動完了",
+        "stage_key": "ready",
+        "startup_error": "",
+        "uptime_sec": 0,
+        "monitor_level": crate::app_config::conf(&shared.root)["monitor_level"]
+            .as_i64().unwrap_or(2),
+        "screen": shared.lock.status(),
+        "job": {"running": runner.running(), "state": runner.snapshot()["state"].clone()},
+    });
+    // 1.28.0 から、**支度は要りません**(業務の処理はこの exe の中)
+    let ready = true;
     found["app_id"] = serde_json::json!(crate::app_config::APP_ID);
     found["display_name"] = serde_json::json!(crate::app_config::DISPLAY_NAME);
     found["version"] = serde_json::json!(crate::app_config::VERSION);
@@ -390,7 +360,7 @@ async fn screen_tab_post(State(shared): State<Shared>, request: Request) -> Resp
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -629,7 +599,7 @@ async fn input_add(State(shared): State<Shared>, request: Request) -> Response {
     let Some(store) = intake_of(&request, &serde_json::Value::Null) else {
         return unknown_intake();
     };
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     match store.add(
@@ -802,7 +772,7 @@ async fn job_cancel(State(shared): State<Shared>, request: Request) -> Response 
 
 /// 本文を JSON として読む(空なら `null`)
 async fn body_json(request: Request) -> serde_json::Value {
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null)
@@ -870,7 +840,7 @@ async fn settings_post(State(shared): State<Shared>, request: Request) -> Respon
             "終わるまで待つか、中止してください",
         );
     }
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     let values: serde_json::Value =
@@ -888,7 +858,7 @@ async fn open_route(State(shared): State<Shared>, request: Request) -> Response 
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -925,7 +895,7 @@ async fn distribution_route(State(shared): State<Shared>, request: Request) -> R
             "終わるまで待つか、中止してください",
         );
     }
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
         .unwrap_or_default();
     let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
@@ -955,9 +925,6 @@ async fn distribution_route(State(shared): State<Shared>, request: Request) -> R
 
 /// `/api/flash` ── ライン速報(**Rust が答えます**。読むだけ)
 async fn flash_route(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(problem) = not_ready(&shared, false) {
-        return problem;
-    }
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
@@ -1005,9 +972,6 @@ fn plate_base(root: &Path) -> Result<PathBuf, String> {
 
 /// `/api/plate` ── 参照パスの様子(ラインの一覧と、見せる期間の既定)
 async fn plate_route(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(problem) = not_ready(&shared, false) {
-        return problem;
-    }
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
@@ -1146,9 +1110,6 @@ fn plate_collect(ask: &PlateAsk) -> Result<plate_source::Collected, Box<Response
 
 /// `/api/plate/graph` ── 期間ぶんまとめて、**グラフのタイル**を返す
 async fn graph_route(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(problem) = not_ready(&shared, false) {
-        return problem;
-    }
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
@@ -1202,9 +1163,6 @@ fn out_dir_of(root: &Path) -> Result<PathBuf, Box<Response>> {
 ///
 /// **ダウンロードはしません。** 出す先は設定部の「出力先フォルダ」です。
 async fn export_route(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(problem) = not_ready(&shared, false) {
-        return problem;
-    }
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
@@ -1330,9 +1288,9 @@ fn lot_ask(root: &Path, asked: &serde_json::Value) -> Result<LotAsk, Box<Respons
 }
 
 async fn asked_of(request: Request) -> Result<serde_json::Value, Box<Response>> {
-    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+    let body = to_bytes(request.into_body(), MAX_BODY)
         .await
-        .map_err(|_| Box::new(refuse(413, "大きすぎます", bridge::TOO_LARGE_MESSAGE)))?;
+        .map_err(|_| Box::new(refuse(413, "大きすぎます", TOO_LARGE_MESSAGE)))?;
     Ok(serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null))
 }
 
@@ -1350,9 +1308,6 @@ fn lot_search(ask: &LotAsk) -> Result<plate_lot::Outcome, Box<Response>> {
 
 /// `/api/plate/lots` ── 期間とロット№で探す(**読むだけ**。何も書きません)
 async fn lots_route(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(problem) = not_ready(&shared, false) {
-        return problem;
-    }
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
@@ -1376,9 +1331,6 @@ async fn lots_route(State(shared): State<Shared>, request: Request) -> Response 
 
 /// `/api/plate/lots/export` ── 当たった行を**出力先フォルダへ** CSV で書く
 async fn lots_export_route(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(problem) = not_ready(&shared, false) {
-        return problem;
-    }
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
@@ -1451,9 +1403,6 @@ async fn lots_export_route(State(shared): State<Shared>, request: Request) -> Re
 /// 開けるのは参照パスの中だけで、**画面から来た字がそのまま道になることは
 /// ありません** ── ラインは一覧にある名前しか受けません。
 async fn plate_paper_route(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(problem) = not_ready(&shared, false) {
-        return problem;
-    }
     if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
@@ -1534,91 +1483,6 @@ async fn static_file(axum::extract::Path(path): axum::extract::Path<String>) -> 
     }
 }
 
-/// 残り全部 ── Python へ中継します
-async fn proxy(State(shared): State<Shared>, request: Request) -> Response {
-    if let Some(refusal) = gate(&shared, &request) {
-        return refusal;
-    }
-    let bridge = shared.bridge.as_ref();
-    let method = request.method().clone();
-    let uri = request.uri().clone();
-    let path = uri.path().to_string();
-    let wants_page = method == "GET" && !path.starts_with("/api/");
-
-    if bridge.phase() == Phase::Starting {
-        let limit = if wants_page { PAGE_WAIT } else { CALL_WAIT };
-        if !bridge.wait_started(limit) && bridge.phase() == Phase::Starting {
-            return html(200, pages::starting());
-        }
-    }
-    if bridge.phase() != Phase::Started {
-        if wants_page {
-            return html(503, failure_page(&shared));
-        }
-        return refuse(
-            503,
-            "本体が動いていません",
-            "このツールを開き直してください",
-        );
-    }
-
-    let host = uri.host().unwrap_or("app.localhost").to_string();
-    let mut headers: Vec<(String, String)> = request
-        .headers()
-        .iter()
-        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
-        .filter(|(k, _)| !k.eq_ignore_ascii_case("host"))
-        .collect();
-    headers.push(("Host".into(), host));
-
-    let body = match to_bytes(request.into_body(), bridge::MAX_BODY).await {
-        Ok(bytes) => bytes,
-        Err(_) => return refuse(413, "大きすぎます", bridge::TOO_LARGE_MESSAGE),
-    };
-
-    match bridge.call(
-        method.as_str(),
-        &path,
-        uri.query().unwrap_or(""),
-        headers,
-        &body,
-    ) {
-        Ok(reply) => {
-            let mut builder = Response::builder().status(reply.status);
-            for (k, v) in &reply.headers {
-                // 長さと転送の方法は運び手(WebView / Axum)が決めます
-                if k.eq_ignore_ascii_case("content-length")
-                    || k.eq_ignore_ascii_case("transfer-encoding")
-                {
-                    continue;
-                }
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            builder
-                .body(Body::from(reply.body))
-                .unwrap_or_else(|_| refuse(500, "応答を組み立てられません", ""))
-        }
-        Err(reason) => {
-            crate::log::warn(format!("{method} {path} に答えられません: {reason}"));
-            if wants_page {
-                html(503, failure_page(&shared))
-            } else {
-                refuse(503, "本体が答えません", &reason)
-            }
-        }
-    }
-}
-
-fn failure_page(shared: &Shared) -> String {
-    let bridge = shared.bridge.as_ref();
-    pages::failure(
-        bridge.failure().as_ref(),
-        &bridge.python(),
-        &bridge.stderr_tail(),
-        &place::log_hint(&shared.root),
-    )
-}
-
 /// **ソケットを開かずに**1件通す(窓から使います)。
 ///
 /// 窓(`src/main.rs`)は独自の宛先 `app://localhost/…` で要求を受け取り、
@@ -1631,7 +1495,7 @@ pub async fn call(router: &Router, request: http::Request<Vec<u8>>) -> http::Res
         .await
         .expect("Router は失敗しません");
     let (parts, body) = response.into_parts();
-    let bytes = to_bytes(body, bridge::MAX_BODY).await.unwrap_or_default();
+    let bytes = to_bytes(body, MAX_BODY).await.unwrap_or_default();
     http::Response::from_parts(parts, bytes.to_vec())
 }
 
@@ -1678,12 +1542,12 @@ mod tests {
     use super::*;
 
     /// 試験で使う合言葉。**ASCII です** ── 見出しに入れた日本語は
-    /// そのままでは読み出せません(本物も `bridge::new_token` で ASCII)
+    /// そのままでは読み出せません(本物も `token::new` で ASCII)
     const 合言葉: &str = "test-token-0123456789";
 
     fn 試験の共有() -> Shared {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        Shared::new(Bridge::stopped_with(root.clone(), 合言葉.into()), root)
+        Shared::with_token(root, 合言葉.into())
     }
 
     /// 合言葉と画面を持った要求(守りそのものは `守り` の試験で見ます)
@@ -1734,7 +1598,7 @@ mod tests {
 
     #[tokio::test]
     async fn 上の階層は取れない() {
-        for path in ["/static/../bridge.py", "/static/js/../../../etc/passwd"] {
+        for path in ["/static/../Cargo.toml", "/static/js/../../../etc/passwd"] {
             let got = 取る(path).await;
             assert_ne!(got.status(), 200, "{path} が通ってしまいました");
         }
@@ -1765,7 +1629,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
         assert_eq!(body["app_id"], crate::app_config::APP_ID);
         assert_eq!(body["pid"], std::process::id());
-        assert_eq!(body["ready"], false, "本体がまだなら ready は false");
+        assert_eq!(body["ready"], true, "業務の処理はこの exe の中にあります");
         assert_eq!(body["version"], crate::app_config::VERSION);
     }
 
@@ -1868,9 +1732,6 @@ mod tests {
         let got = 取る("/favicon.ico").await;
         assert_eq!(got.status(), 200);
         assert!(String::from_utf8_lossy(got.body()).contains("<svg"));
-        // 本体がまだなら、画面は**理由**を出します(503)
-        let got = 取る("/").await;
-        assert_eq!(got.status(), 503);
     }
 
     /// 覚えておくタブ(ポートが毎回変わるので localStorage は使えません)
@@ -1896,12 +1757,18 @@ mod tests {
         let _ = std::fs::remove_file(data.join("screen.json"));
     }
 
+    /// 1.28.0: **待つ相手がいません**(業務の処理はこの exe の中)
     #[tokio::test]
-    async fn 本体が動いていなければ画面は理由を出す() {
+    async fn 画面はすぐ出る() {
         let got = 取る("/").await;
-        assert_eq!(got.status(), 503);
+        assert_eq!(got.status(), 200);
         let text = String::from_utf8_lossy(got.body()).to_string();
         assert!(text.contains("<html"), "画面は HTML で返します");
+        assert!(
+            text.contains("panel-convert"),
+            "やることの画面が入っています"
+        );
+        assert!(text.contains(合言葉), "合言葉を画面へ渡します");
     }
 }
 

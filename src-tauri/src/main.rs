@@ -1,11 +1,9 @@
 //! エクセル → CSV 変換器 デスクトップ版の外枠(Rust / Tauri)
 //!
-//! **業務の処理は1つも持ちません。** 変換・機側データ集計・設定・ログは
-//! Python のままです(`bridge.py` → `app/` → `converter/` → `vendor/`)。
+//! **業務の処理は `xlcsv-core` が持ちます**(1.28.0 で Python を外しました)。
 //! ここが持つのは OS の仕事だけです:
 //!
 //! - 窓(WebView2 / WebKitGTK)を出す
-//! - Python を子として起こし、落ちたら理由を窓に出す
 //! - 画面の要求(`app://localhost/…`)を口(`xlcsv-core` の Axum Router)へ渡す
 //! - 2つ目を起こさせない(`runtime/desktop.lock`)
 //! - 終わるときに確かめる(変換中なら訊く)
@@ -13,8 +11,8 @@
 //! **ポートを使いません。** ブラウザ版のように 127.0.0.1 で待ち受けないので、
 //! ファイアウォールの警告も、ポートの取り合いもありません。
 //! ブラウザ版(`Start.vbs`)は予備としてそのまま残っています ──
-//! **同時には動きません**(あとから開いたほうが止まります。判定は Python 側の
-//! `converter/launch_marker.py`)。
+//! **同時には動きません**(あとから開いたほうが止まります。判定は錠と
+//! `xlcsv_core::control` の state.json です)。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -30,7 +28,6 @@ use tauri::{
 use tauri_plugin_dialog::{
     DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
 };
-use xlcsv_core::bridge::{self, Bridge, Phase};
 use xlcsv_core::router as web;
 use xlcsv_core::{control, place};
 
@@ -83,7 +80,7 @@ fn version_of(root: &Path) -> Option<(u64, u64, u64)> {
 ///
 /// Windows の「すべて展開」は、同じ名前のフォルダがすでにあるところへ
 /// 展開すると1つ下へ入れ子になります(`…\main\main\`)。exe は自分と同じ
-/// 階層の `bridge.py` を使うので、**新しい中身が1つ下に入ったまま古い
+/// 階層の `config\app.json` を読むので、**新しい中身が1つ下に入ったまま古い
 /// 中身で動く**ことがありました ── そのときはこちらから下を見ます。
 ///
 /// **上げる方向にしか動きません。** 版が読めないフォルダ・同じ版・古い版は
@@ -93,7 +90,7 @@ fn newer_inside(root: &Path) -> Option<PathBuf> {
     let mut found = None;
     for entry in std::fs::read_dir(root).ok()?.flatten().take(LOOK_INSIDE) {
         let dir = entry.path();
-        if !dir.is_dir() || !dir.join("bridge.py").is_file() {
+        if !dir.is_dir() || !is_root(&dir) {
             continue;
         }
         if let Some(version) = version_of(&dir) {
@@ -106,12 +103,17 @@ fn newer_inside(root: &Path) -> Option<PathBuf> {
     found
 }
 
-/// ツール一式の置き場所。`bridge.py` が居るフォルダを、exe から上へたどって探します。
+/// ここがツール一式の置き場所か(**目印は `config\app.json`**)
+fn is_root(dir: &Path) -> bool {
+    dir.join("config").join("app.json").is_file()
+}
+
+/// ツール一式の置き場所。`config\app.json` が居るフォルダを、exe から上へたどって探します。
 /// `XLCSV_ROOT` で指定もできます(開発中に `target/release` から動かすため)。
 ///
 /// 見つけたあと、**1つ下に新しい中身が入っていないか**も見ます(`newer_inside`)。
-/// 入っていればそちらで動かし、どこへ移ったかを `XLCSV_INSIDE_FROM` で
-/// Python 側へ伝えます(画面と診断情報に出します)。
+/// 入っていればそちらで動かし、どこへ移ったかを `XLCSV_INSIDE_FROM` に
+/// 覚えます(記録と診断情報に出します)。
 fn app_root() -> PathBuf {
     let found = picked_root();
     let mut at = found.clone();
@@ -130,14 +132,14 @@ fn app_root() -> PathBuf {
 fn picked_root() -> PathBuf {
     if let Ok(found) = std::env::var("XLCSV_ROOT") {
         let path = PathBuf::from(found);
-        if path.join("bridge.py").is_file() {
+        if is_root(&path) {
             return path;
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         let mut at = exe.parent().map(Path::to_path_buf);
         while let Some(dir) = at {
-            if dir.join("bridge.py").is_file() {
+            if is_root(&dir) {
                 return dir;
             }
             at = dir.parent().map(Path::to_path_buf);
@@ -197,7 +199,7 @@ fn quiet() -> bool {
             .unwrap_or(false)
 }
 
-fn confirm_close(app: AppHandle, bridge: Arc<Bridge>) {
+fn confirm_close(app: AppHandle) {
     if CONFIRMING.swap(true, Ordering::SeqCst) {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.unminimize();
@@ -206,53 +208,39 @@ fn confirm_close(app: AppHandle, bridge: Arc<Bridge>) {
         return;
     }
     thread::spawn(move || {
-        let json = vec![("Content-Type".to_string(), "application/json".to_string())];
-        let ask = bridge.call("POST", "/api/shutdown", "", json.clone(), b"{}");
-        match ask {
-            Ok(reply) if reply.status == 409 => {
-                // 変換中。**訊いてから**にします(途中で落とすと半分書いた
-                // CSVが残ります)
-                let found = serde_json::from_slice::<serde_json::Value>(&reply.body).ok();
-                let text = |key: &str| {
-                    found
-                        .as_ref()
-                        .and_then(|v| v.get(key))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string()
-                };
-                let message = match (text("reason"), text("detail")) {
-                    (reason, detail) if !reason.is_empty() => {
-                        format!("{reason}\n\n{detail}")
-                    }
-                    _ => "変換中です。中止して終了しますか?".into(),
-                };
-                if quiet() {
-                    // 訊く相手がいません。**中断はしません** ── 変換中なら
-                    // そのまま動かし続けます(止めたいときは --stop --force)
-                    xlcsv_core::log::info("変換中なので窓を閉じません(訊く相手がいません)");
-                    CONFIRMING.store(false, Ordering::SeqCst);
-                    return;
-                }
-                let answer = app
-                    .dialog()
-                    .message(message)
-                    .title(TITLE)
-                    .kind(MessageDialogKind::Warning)
-                    .buttons(MessageDialogButtons::OkCancelCustom(
-                        QUIT_YES.into(),
-                        QUIT_NO.into(),
-                    ))
-                    .blocking_show_with_result();
-                if chose_quit(&answer) {
-                    let _ = bridge.call("POST", "/api/shutdown", "", json, br#"{"force": true}"#);
-                    exit_soon(app);
-                } else {
-                    CONFIRMING.store(false, Ordering::SeqCst);
-                }
-            }
-            // 200: Python が `quit` を知らせてきます。来なくても少し待って終えます
-            _ => exit_soon(app),
+        let runner = xlcsv_core::jobs::runner();
+        if !runner.running() {
+            exit_soon(app);
+            return;
+        }
+        // 変換中。**訊いてから**にします(途中で落とすと半分書いたCSVが残ります)
+        let job = runner.snapshot();
+        let message = format!(
+            "変換中です。\n\n{}/{} 本まで進んでいます。中止して終了しますか?",
+            job["done"], job["total"]
+        );
+        if quiet() {
+            // 訊く相手がいません。**中断はしません** ── 変換中なら
+            // そのまま動かし続けます(止めたいときは --stop --force)
+            xlcsv_core::log::info("変換中なので窓を閉じません(訊く相手がいません)");
+            CONFIRMING.store(false, Ordering::SeqCst);
+            return;
+        }
+        let answer = app
+            .dialog()
+            .message(message)
+            .title(TITLE)
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                QUIT_YES.into(),
+                QUIT_NO.into(),
+            ))
+            .blocking_show_with_result();
+        if chose_quit(&answer) {
+            runner.cancel();
+            exit_soon(app);
+        } else {
+            CONFIRMING.store(false, Ordering::SeqCst);
         }
     });
 }
@@ -284,23 +272,6 @@ fn attach_console() {
         }
         AttachConsole(ATTACH_PARENT_PROCESS);
     }
-}
-
-/// 変換が走っているか(Python 側の `/api/job` に訊く)。
-///
-/// 連携契約 v1 §6: 走っているあいだ `--stop` は 3(止めない)を返します。
-/// 答えが取れないときは「走っていない」とみなします ── 取れないのは
-/// 本体がまだ起きていないときで、そのときは走っていないからです。
-fn job_running(bridge: &Arc<Bridge>) -> bool {
-    if bridge.phase() != Phase::Started {
-        return false;
-    }
-    let Ok(reply) = bridge.call("GET", "/api/job", "", Vec::new(), b"") else {
-        return false;
-    };
-    serde_json::from_slice::<serde_json::Value>(&reply.body)
-        .map(|v| v["job"]["running"].as_bool().unwrap_or(false))
-        .unwrap_or(false)
 }
 
 fn main() {
@@ -393,19 +364,13 @@ fn main() {
         Box::leak(Box::new(lock)); // 終わるまで握っておきます
     }
 
-    let bridge = Bridge::new(root.clone(), bridge::new_token());
-    // 変換が走っているあいだは止めません(いまは Python 側が走らせています)
-    let asking = bridge.clone();
-    control::set_busy_probe(move || job_running(&asking));
+    // 変換が走っているあいだは止めません(連携契約 v1 §6)
+    control::set_busy_probe(|| xlcsv_core::jobs::runner().running());
 
     // **口は1つ**(`xlcsv-core` の Axum Router)。窓はそれを
     // **ソケットを開かずに**呼びます ── ポートの取り合いもファイアウォールの
-    // 警告もありません。ブラウザ版は同じ Router を `serve()` で出します
-    let routes = web::router(web::Shared::new(bridge.clone(), root.clone()));
-
-    let for_close = bridge.clone();
-    let for_setup = bridge.clone();
-    let for_exit = bridge.clone();
+    // 警告もありません。ブラウザ版は同じ Router を待ち受けに載せます
+    let routes = web::router(web::Shared::new(root.clone()));
 
     let app = tauri::Builder::default()
         // 2つ目を開こうとしたら、開いている窓を前に出すだけ
@@ -434,7 +399,7 @@ fn main() {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
-                    confirm_close(window.app_handle().clone(), for_close.clone());
+                    confirm_close(window.app_handle().clone());
                 }
             }
         })
@@ -447,19 +412,6 @@ fn main() {
             // `--stop` で止まるとき(未保存・処理中が無いと確かめたあと): 窓を閉じて終わる
             let handle = app.handle().clone();
             control::set_exit_hook(move || handle.exit(0));
-            let handle = app.handle().clone();
-            for_setup.set_on_quit(move || handle.exit(0));
-            let handle = app.handle().clone();
-            for_setup.set_on_lost(move || {
-                // 理由の画面を出します(読み直すと `handle` が失敗の画面を返します)
-                if let Some(window) = handle.get_webview_window("main") {
-                    let _ = window.eval("location.reload()");
-                }
-            });
-            // Python は別のスレッドで起こします。窓はすぐ出します
-            let starter = for_setup.clone();
-            thread::spawn(move || starter.start());
-
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(app_url("/")))
                 .title(TITLE)
                 .inner_size(1280.0, 860.0)
@@ -483,7 +435,6 @@ fn main() {
     app.run(move |_app, event| {
         if let RunEvent::Exit = event {
             // 標準入力を閉じて Python に終わってもらいます。終わらなければ止めます
-            for_exit.shutdown(Duration::from_secs(8));
             control::finish();
             xlcsv_core::log::info("終了しました");
         }
@@ -527,10 +478,11 @@ mod tests {
         std::env::remove_var("XLCSV_LOCAL_DIR");
         assert!(place::log_hint(&dir).contains("変換器テスト"));
 
-        // `XLCSV_ROOT` は bridge.py が居るときだけ効く
+        // `XLCSV_ROOT` は config/app.json が居るときだけ効く
         std::env::set_var("XLCSV_ROOT", &dir);
-        assert_ne!(app_root(), dir, "bridge.py が無いフォルダは使わない");
-        std::fs::write(dir.join("bridge.py"), "").unwrap();
+        assert_ne!(app_root(), dir, "config/app.json が無いフォルダは使わない");
+        std::fs::create_dir_all(dir.join("config")).unwrap();
+        std::fs::write(dir.join("config").join("app.json"), "{}").unwrap();
         assert_eq!(app_root(), dir);
         std::env::remove_var("XLCSV_ROOT");
 
@@ -539,7 +491,8 @@ mod tests {
         // 入れ子: 1つ下に新しい中身があれば、そちらで動かす
         let nest = dir.join("excel-layout-csv-converter-main");
         std::fs::create_dir_all(nest.join("config")).unwrap();
-        std::fs::write(nest.join("bridge.py"), "").unwrap();
+        std::fs::create_dir_all(nest.join("config")).unwrap();
+        std::fs::write(nest.join("config").join("app.json"), "{}").unwrap();
         std::fs::write(
             dir.join("config").join("app.json"),
             r#"{"local_dir_name": "変換器テスト", "version": "1.12.0"}"#,

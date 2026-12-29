@@ -23,7 +23,6 @@
 pub mod access;
 pub mod app_config;
 pub mod assets;
-pub mod bridge;
 pub mod browser;
 pub mod check;
 pub mod check_report;
@@ -37,7 +36,6 @@ pub mod html;
 pub mod intake;
 pub mod jobs;
 pub mod log;
-pub mod pages;
 pub mod place;
 pub mod plate_graph;
 pub mod plate_lot;
@@ -54,10 +52,10 @@ pub mod shell;
 pub mod stop_reasons;
 pub mod tally;
 pub mod tally_csv;
+pub mod token;
 pub mod totals;
 pub mod workday;
 pub mod xlsx;
 pub mod xlsx_read;
 
-pub use bridge::{Bridge, Phase};
 pub use router::{bind, call, router, serve, serve_on};

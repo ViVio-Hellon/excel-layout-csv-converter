@@ -147,39 +147,41 @@ class LaunchFileTests(unittest.TestCase):
 class DistributionListTests(unittest.TestCase):
     r"""配るもの(Actions の「フォルダまるごと」)に**取りこぼしが無いか**
 
-    配るのは exe 1つではありません ── 画面も変換も Python 側にあります。
-    新しい exe だけを古いフォルダへ入れると、窓は新しいのに中身は古いまま
-    になり、**画面には古い版が出ます**(1.13.2 の exe でそう見えました)。
+    1.28.0 で Python を外したので、配るのは
 
-    取りこぼすと「配ったのに起動しない」になるので、**根に置いてある
-    モジュールが全部入っているか**をここで見ます。
+        ExcelCsvConverter.exe   窓・ブラウザ版・変換・集計・画面(ぜんぶ)
+        config\app.json         アプリID・上限・ラインの決まり
+        入口(Start.vbs / start.bat / stop.bat / launcher_*.bat / 比べる.bat)
+        docs\                   手引き
+
+    だけです。**exe だけを古いフォルダへ入れない**ように、設定と入口が
+    一覧に入っているかをここで見ます。
     """
 
     ROOT = Path(__file__).resolve().parent.parent
     WORKFLOW = ROOT / ".github" / "workflows" / "デスクトップ版をつくる.yml"
 
-    #: 配らないもの(配った先では使いません)
-    NOT_SHIPPED = {"stop.py"}
+    #: 配るもの(名前が一覧に出てくること)
+    SHIPPED = ("config", "docs", "Start.vbs", "start.bat", "stop.bat",
+               "launcher_check.bat", "launcher_stop.bat", "比べる.bat",
+               "README.md")
 
-    def test_根のモジュールは全部配る(self) -> None:
+    def test_配るものが一覧に入っている(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        missing = []
-        for path in sorted(self.ROOT.glob("*.py")):
-            if path.name in self.NOT_SHIPPED:
-                continue
-            if f'"{path.name}"' not in text:
-                missing.append(path.name)
+        missing = [name for name in self.SHIPPED if f'"{name}"' not in text]
         self.assertEqual(missing, [],
                          "配るものの一覧に入っていません"
                          "(.github/workflows/デスクトップ版をつくる.yml)")
 
-    def test_フォルダも全部配る(self) -> None:
+    def test_pythonはもう配らない(self) -> None:
+        """**Python は外しました**(1.28.0)。残っていれば気づけるように。"""
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        for name in ("app", "converter", "config", "vendor", "docs"):
-            self.assertIn(f'"{name}"', text, f"{name} を配っていません")
+        for gone in ("start_app.py", "bridge.py", "converter", "vendor",
+                     "requirements.txt", "process_manager.py"):
+            self.assertNotIn(f'"{gone}"', text, f"{gone} がまだ配る一覧にあります")
+        self.assertEqual(sorted(p.name for p in self.ROOT.glob("*.py")), [],
+                         "根に Python が残っています")
 
-    def test_起動するものと止めるものが入っている(self) -> None:
-        text = self.WORKFLOW.read_text(encoding="utf-8")
-        for name in ("Start.vbs", "start.bat", "stop.bat",
-                     "ExcelCsvConverter.exe"):
-            self.assertIn(name, text, f"{name} を配っていません")
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,41 +1,47 @@
-# 残っている Python（第5段(2)で外すもの）
+# Python は外しました(1.28.0)と、戻し方
 
-1.27.0 時点の一覧です。**まだ配っています** ── 画面の口(27のうち約20)を
-Python が答えているためで、外すのはそれを Rust へ移してからです。
+配布物にも、リポジトリにも、**Python は1行もありません**。画面も変換も
+機側データ集計も設定も、`ExcelCsvConverter.exe` の中(Rust)にあります。
 
-外す直前のコミットには印（タグ `python-last`）を付けます。すぐ戻せるように
-するためです（禁止事項「既存機能を確認せずに削除する」を避けます）。
+## 何を外したか
 
-## 1. 配るもの（配布フォルダに入っている）
+| まとまり | 何だったか | いまはどこ |
+|---|---|---|
+| `start_app.py` `boot_server.py` `launch_guard.py` `process_manager.py` | 起動・起動待ち画面・多重起動・停止 | `src-tauri/src/main.rs` と `core/src/{browser,control,place}.rs` |
+| `bridge.py` | 窓/ブラウザ版からの呼び出しを受ける橋 | **要りません**(口は Rust の Router 1つ) |
+| `app/`(9本) | 画面の口27 | `core/src/router.rs`(+ `guard` `shell` `screen_lock`) |
+| `converter/`(29本) | 設定・ログ・仕事・取り込み・配布設定・停止内訳・板集計など | `core/src/*.rs`(`settings` `jobs` `intake` `distribution` `stop_reasons` …) |
+| `vendor/`(48本) | 日報管理ツール v3.96.0 の写し | 共通部品 `nippou-core`(all-tools、コミット固定) |
+| `tests/`(28本) | Python 側の試験と突き合わせ | Rust の試験(`cargo test`)と**正解データ**(`tests/golden`) |
 
-| まとまり | ファイル | 行 | 役目 | 第5段(2)でどうするか |
-|---|---|---|---|---|
-| 入口 | `start_app.py` `boot_server.py` `launch_guard.py` `process_manager.py` | 約900 | 起動・起動待ち画面・多重起動・停止 | **もう使いません**(1.27.0 で入口は exe になりました)。外します |
-| 橋 | `bridge.py` | 約300 | 窓/ブラウザ版からの呼び出しを受ける | 口を移し終えたら外します |
-| 画面の口 | `app/`(9本) | 1,326 | 27の口のうち約20(入力・仕事・設定・診断・占有・心拍) | Rust の `router.rs` へ移します |
-| 業務 | `converter/`(29本) | 8,864 | 設定・ログ・仕事の仕組み・占有・終了監視・配布設定・Access 連携など | Rust へ移します(**変換・集計・出力はもう Rust です**) |
-| 写し | `vendor/`(48本) | 12,837 | 日報管理ツール v3.96.0 の写し | **Rust 側はもう見ていません**(共通部品 `nippou-core`)。画面の口を移したら外します |
-| ほか | `server.py` `convert.py` | 約300 | 旧い入口と手元用 | 外します |
+**Access の読み書き(cscript → VBScript → ADODB → ACE)は残しています** ──
+`core/src/access.rs` が、写しと同じ手順の VBScript を書いて `cscript.exe`
+に渡します(伝送用ファイルが `.sqlite3` のときは、そちらを先に読みます)。
 
-## 2. 配らないもの（リポジトリの中だけ）
+## 戻し方(すぐ戻せます)
 
-| まとまり | ファイル | 行 | 役目 |
-|---|---|---|---|
-| 試験 | `tests/`(28本) | 7,855 | Python 側の試験と**突き合わせ試験**(Rust と同じ結果か) |
-| 道具 | `scripts/`(7本) | 973 | 突き合わせ・座標表づくりなど |
+外す直前のコミットを、**ブランチ `python-last`** として残してあります。
 
-**突き合わせ試験は、最後まで残します** ── Python を外す前に「同じ結果が
-出ている」ことを見るためのものだからです。外すときは、その版の Python を
-`python-last` のタグから取り出して比べられます。
+```bat
+rem 中身を見るだけ(いまの作業はそのまま)
+git fetch origin python-last
+git switch --detach origin/python-last
 
-## 3. 外す順番（案）
+rem その版の exe を作る(Python も要ります)
+cd src-tauri && cargo build --release
 
-1. 入口(`start_app.py` ほか)── **もう呼ばれていません**。先に外せます
-2. 画面の口を Rust へ(`/api/input*` `/api/job*` `/api/settings` `/api/screen/*`
-   `/api/alive` `/api/open` `/api/diagnostics` `/api/distribution` `/api/shutdown`)
-3. `converter/` の残り(設定の**書き込み**・ログ・終了監視・配布設定・Access 連携)
-4. `bridge.py` と `vendor/` を外す（ここで Python 依存ゼロ）
-5. Python の入っていない端末で確かめる
+rem 戻すなら(相談のうえで)
+git switch -c 戻す origin/python-last
+```
 
-**Access の読み書き(`cscript` → VBScript → ADODB → ACE)は、そのままです** ──
-VBScript は Python ではないので、残して構いません（今回の指示）。
+- `python-last` は **1.27.0 の最後**です(画面の口はもう Rust ですが、
+  Python 側も残っていて、両方で動かせます)
+- その版では `python -m unittest discover -s tests` が通ります
+  ── 突き合わせ試験(Python版と Rust版の答えくらべ)もそこにあります
+- いまの版との出力の違いは `tests/golden/前の版/` と `今の版/` で
+  見られます(違いは日報 4.54.5 で変わったところだけ)
+
+## 現場で確かめるとき
+
+Python の入っていない端末に、配布フォルダをそのまま置いて
+`Start.vbs` をダブルクリックしてください。**何も入れずに動きます。**

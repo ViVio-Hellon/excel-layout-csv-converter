@@ -16,8 +16,8 @@ use rust_embed::Embed;
 #[folder = "../../app/static/"]
 pub struct Static;
 
-/// 拡張子から種類を決めます。**Python 側(`mimetypes`)と同じ答えにします**
-/// ── 画面が読み込めるかどうかはここで決まるので、2通りの答えを作りません。
+/// 拡張子から種類を決めます。**前の版(Python の `mimetypes`)と同じ答え**
+/// にしてあります ── 画面が読み込めるかどうかはここで決まるためです。
 pub fn content_type(name: &str) -> String {
     let kind = match name.rsplit('.').next().unwrap_or("") {
         "css" => "text/css",
@@ -31,7 +31,7 @@ pub fn content_type(name: &str) -> String {
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
     };
-    // Python 側は種類に関わらず charset を付けています。合わせます
+    // 前の版は種類に関わらず charset を付けていました。合わせます
     format!("{kind}; charset=utf-8")
 }
 
@@ -81,7 +81,7 @@ mod tests {
     }
 
     #[test]
-    fn 種類はpythonと同じ答え() {
+    fn 種類は前の版と同じ答え() {
         assert_eq!(content_type("app.js"), "text/javascript; charset=utf-8");
         assert_eq!(content_type("base.css"), "text/css; charset=utf-8");
         assert_eq!(

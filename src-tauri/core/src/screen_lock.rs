@@ -109,7 +109,7 @@ impl ScreenLock {
                 };
             }
         }
-        let screen_id = crate::bridge::new_token();
+        let screen_id = crate::token::new();
         *held = Some(Holder {
             tab_id: tab_id.to_string(),
             screen_id: screen_id.clone(),

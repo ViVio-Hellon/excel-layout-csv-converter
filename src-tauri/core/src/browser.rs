@@ -8,10 +8,8 @@
 //! 取った口は、そのまま待ち受けへ渡します(開け直しません)。
 
 use std::path::PathBuf;
-use std::thread;
 use std::time::Duration;
 
-use crate::bridge::{self, Bridge};
 use crate::{control, log, place, router as web};
 
 /// 既定のブラウザで開く。**落ちません**(開けなければ記録だけ残します)
@@ -47,9 +45,6 @@ pub fn reused(mode: &str) -> i32 {
     }
 }
 
-/// 本体(Python)の準備を待つ上限。これを過ぎたら理由を出します
-const READY_WAIT_SECS: u64 = 90;
-
 /// 試験のときだけ使う待ち受け口(`--port`)。ふだんは 0(OS が選ぶ)
 fn test_port(args: &[String]) -> u16 {
     args.iter()
@@ -75,23 +70,12 @@ pub fn run_with(root: PathBuf, args: &[String]) -> ! {
     Box::leak(Box::new(lock));
     control::begin(&root, "browser");
 
-    let bridge = Bridge::new(root.clone(), bridge::new_token());
-    bridge.set_on_quit(|| {
-        log::info("画面から終了を受け取りました");
-        control::finish();
-        std::process::exit(0);
-    });
-    let starter = bridge.clone();
-    thread::spawn(move || starter.start());
-
-    let routes = web::router(web::Shared::new(bridge.clone(), root.clone()));
+    let routes = web::router(web::Shared::new(root.clone()));
     let turn = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("待ち受けの仕組みを作れません");
-    let inside = bridge.clone();
     let ran = turn.block_on(async move {
-        let bridge = inside;
         // 連携契約 v1 §4: ポート0で OS に選ばせ、この口をそのまま待ち受けへ渡します
         let bound = match web::bind(test_port(args)).await {
             Ok(bound) => bound,
@@ -108,36 +92,8 @@ pub fn run_with(root: PathBuf, args: &[String]) -> ! {
         };
         let url = format!("http://127.0.0.1:{}/", bound.port);
         log::info(format!("ブラウザ版で待ち受けます {url}"));
-        // **本体(Python)の準備を待ってから** ready にします(連携契約 v1 §3:
-        // 業務画面を開ける状態になったとき)。待っているあいだは progress を
-        // 出します ── `/api/health` の ready が true になってから、ランチャーが
-        // 画面を開くためです(§4)
-        control::emit(
-            "progress",
-            "browser",
-            std::process::id(),
-            serde_json::json!({"message": "本体の準備をしています"}),
-        );
-        let waiting = bridge.clone();
-        let started = tokio::task::spawn_blocking(move || {
-            waiting.wait_started(Duration::from_secs(READY_WAIT_SECS))
-        })
-        .await
-        .unwrap_or(false);
-        if !started {
-            let why = bridge
-                .failure()
-                .map(|f| f.message)
-                .unwrap_or_else(|| "本体の準備が終わりません".to_string());
-            log::warn(format!("ready を出せません: {why}"));
-            control::emit_error("browser", "internal", &why);
-            if control::launcher() {
-                // ランチャー管理下では、ここで終わります(契約 §3)
-                control::finish();
-                return Err(());
-            }
-            // 単独で起こしたときは、理由の画面を見せるために待ち受けは続けます
-        }
+        // **業務の処理はこの exe の中**です(1.28.0 で Python を外しました)。
+        // 待つ相手がいないので、待ち受けを始めたらすぐ ready です(契約 §3)
         // 契約の url は**入口だけ**(url + api/health で確かめられるように)
         control::ready_browser(&url);
         let stop = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -158,7 +114,6 @@ pub fn run_with(root: PathBuf, args: &[String]) -> ! {
         }
         Ok(())
     });
-    bridge.shutdown(Duration::from_secs(8));
     control::finish();
     log::info("終了しました");
     std::process::exit(if ran.is_ok() { 0 } else { 1 });

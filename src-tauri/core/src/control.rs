@@ -299,9 +299,9 @@ pub fn working() -> bool {
 
 /// **変換が走っているか**を訊く手だてを登録する。
 ///
-/// 変換そのものは、いまはまだ Python 側(`converter/jobs.py`)が走らせて
-/// いるので、`--stop` の判断には**向こうに訊いた答え**も混ぜます。
-/// (第5段で Python を外したら、`Busy` だけで足りるようになります)
+/// `--stop` の判断に使います(`jobs::runner().running()` を渡します)。
+/// 書き出しの最中は `Busy` でも止めませんが、仕事そのものは別の糸で
+/// 走るので、こちらでも見ます。
 pub fn set_busy_probe(f: impl Fn() -> bool + Send + Sync + 'static) {
     let cell = BUSY_PROBE.get_or_init(|| Mutex::new(None));
     *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
@@ -461,7 +461,7 @@ fn assess(l: &Live, now: SystemTime) -> (bool, String) {
     // 窓はあるのに**画面が答えない**とき(いちど答えた画面が黙った)は、
     // 未保存があるか分からないので止めません。
     // ただし**一度も答えていない**なら、まだ何も打てていないので止めてよい
-    // ── 本体(Python)が起きられず、やることの画面が出ていないときです
+    // ── 窓は出たが、画面がまだ読み込まれていないときです
     if l.mode == "desktop" && l.ever_page && live_pages.is_empty() {
         return (
             false,

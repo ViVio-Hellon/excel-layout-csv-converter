@@ -18,8 +18,7 @@ fn main() {
     let root = PathBuf::from(std::env::var("XLCSV_ROOT").unwrap_or_else(|_| ".".into()));
 
     let token = "api-dump-token".to_string();
-    let bridge = xlcsv_core::bridge::Bridge::stopped_with(root.clone(), token.clone());
-    let shared = xlcsv_core::router::Shared::new(bridge, root);
+    let shared = xlcsv_core::router::Shared::with_token(root, token.clone());
     let screen = shared.lock.claim("api-dump", "api-dump").screen_id;
     let routes = xlcsv_core::router::router(shared);
 

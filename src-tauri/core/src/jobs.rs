@@ -266,7 +266,7 @@ impl Runner {
     }
 
     fn new_id() -> String {
-        crate::bridge::new_token().chars().take(12).collect()
+        crate::token::new().chars().take(12).collect()
     }
 
     /// 変換を始める。**始められないときは理由を返します**

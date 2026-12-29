@@ -84,7 +84,10 @@ fn compare_with_golden(made: &Path, want: &Path, what: &str) {
     let mine = files_in(made);
     let names: Vec<&String> = mine.keys().collect();
     let want_names: Vec<&String> = theirs.keys().collect();
-    assert_eq!(names, want_names, "{what}: 出したファイルの顔ぶれが違います");
+    assert_eq!(
+        names, want_names,
+        "{what}: 出したファイルの顔ぶれが違います"
+    );
     for (name, body) in &mine {
         assert_eq!(
             body,
@@ -121,7 +124,11 @@ fn 機側データ集計は正解と1バイトも違わない() {
     let coil = xlcsv_core::tally::coil_lines(&root());
     let names = xlcsv_core::tally_csv::StopNames::new();
     let built = xlcsv_core::tally::build(&paths, false, &coil, &names);
-    assert!(!built.rows.is_empty(), "拾えていません: {}", built.summary());
+    assert!(
+        !built.rows.is_empty(),
+        "拾えていません: {}",
+        built.summary()
+    );
     let out = work("tally");
     if !built.rows.is_empty() {
         xlcsv_core::tally::write_csvs(&built.rows, &built.lines, &out, &coil).unwrap();
@@ -149,11 +156,8 @@ fn 前の版との違いは分かっているものだけ() {
         |_one, _at, _all| {},
     );
     let mut report = xlcsv_core::cli::Report::default();
-    let code = xlcsv_core::cli::compare_into(
-        &mut report,
-        &golden().join("前の版").join("変換"),
-        &out,
-    );
+    let code =
+        xlcsv_core::cli::compare_into(&mut report, &golden().join("前の版").join("変換"), &out);
     assert_eq!(
         code,
         0,
