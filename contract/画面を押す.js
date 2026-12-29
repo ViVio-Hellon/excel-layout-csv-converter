@@ -22,6 +22,11 @@ if (!exe) { console.error("exe を渡してください"); process.exit(2); }
 
 const root = path.resolve(__dirname, "..");
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "xlcsv-screen-"));
+//: ツールと同じ置き場所を見ないと、--status も --stop も**別の相手**を見ます
+const env = { ...process.env,
+  XLCSV_LOCAL_DIR: path.join(work, "local"),
+  XLCSV_LAUNCH_DIR: path.join(work, "launch"),
+  XLCSV_QUIET: "1" };
 const outDir = path.join(work, "出力");
 const books = path.join(root, "tests", "golden", "books");
 fs.mkdirSync(outDir, { recursive: true });
@@ -30,11 +35,8 @@ function say(step) { console.log(`\n=== ${step} ===`); }
 
 async function main() {
   say("起動(ブラウザ版・ランチャー管理下)");
-  const tool = spawn(exe, ["--browser", "--no-browser", "--launcher-protocol", "1"], {
-    env: { ...process.env, XLCSV_LOCAL_DIR: path.join(work, "local"),
-           XLCSV_LAUNCH_DIR: path.join(work, "launch"), XLCSV_QUIET: "1" },
-    stdio: ["ignore", "pipe", "inherit"],
-  });
+  const tool = spawn(exe, ["--browser", "--no-browser", "--launcher-protocol", "1"],
+    { env, stdio: ["ignore", "pipe", "inherit"] });
   let url = "";
   tool.stdout.setEncoding("utf8");
   for await (const chunk of tool.stdout) {
@@ -126,11 +128,14 @@ async function main() {
   if (!/ローカル領域/.test(diag)) throw new Error("診断の中身が足りません");
   console.log("診断は出ました");
 
+  say("状態と停止(連携契約 v1 §5・§6)");
+  const asked = spawnSync(exe, ["--status", "--text"], { encoding: "utf8", env });
+  console.log("状態:", asked.status, asked.stdout.trim());
+  if (asked.status !== 0) throw new Error(`使えるはずです: ${asked.stdout}`);
+  const stopped = spawnSync(exe, ["--stop"], { encoding: "utf8", env });
+  console.log("停止:", stopped.status, stopped.stdout.trim());
+  if (stopped.status !== 0) throw new Error(`止まるはずです: ${stopped.stdout}`);
   await browser.close();
-
-  say("停止");
-  const stopped = spawnSync(exe, ["--stop", "--force"], { encoding: "utf8" });
-  console.log("終了コード:", stopped.status, stopped.stdout.trim());
 
   if (problems.length) {
     console.error("画面の誤り:\n" + problems.join("\n"));
@@ -139,4 +144,8 @@ async function main() {
   console.log("\n画面の操作は、ぜんぶ通りました。");
 }
 
-main().catch((e) => { console.error(e); spawnSync(exe, ["--stop", "--force"]); process.exit(1); });
+main().catch((e) => {
+  console.error(e);
+  spawnSync(exe, ["--stop", "--force"], { env });   // 後片付け(同じ置き場所で)
+  process.exit(1);
+});
