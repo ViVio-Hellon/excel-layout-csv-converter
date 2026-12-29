@@ -479,11 +479,12 @@ mod tests {
         assert!(place::log_hint(&dir).contains("変換器テスト"));
 
         // `XLCSV_ROOT` は config/app.json が居るときだけ効く
+        let 空 = dir.join("からっぽ");
+        std::fs::create_dir_all(&空).unwrap();
+        std::env::set_var("XLCSV_ROOT", &空);
+        assert_ne!(app_root(), 空, "config/app.json が無いフォルダは使わない");
         std::env::set_var("XLCSV_ROOT", &dir);
-        assert_ne!(app_root(), dir, "config/app.json が無いフォルダは使わない");
-        std::fs::create_dir_all(dir.join("config")).unwrap();
-        std::fs::write(dir.join("config").join("app.json"), "{}").unwrap();
-        assert_eq!(app_root(), dir);
+        assert_eq!(app_root(), dir, "config/app.json が居れば使う");
         std::env::remove_var("XLCSV_ROOT");
 
         std::env::set_var("XLCSV_LOCAL_DIR", dir.join("local"));
