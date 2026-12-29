@@ -29,6 +29,7 @@ pub mod cli;
 pub mod control;
 
 pub mod flash;
+pub mod guard;
 pub mod html;
 pub mod log;
 pub mod pages;
@@ -41,8 +42,10 @@ pub mod plate_source;
 pub mod report_db;
 pub mod router;
 pub mod run;
+pub mod screen_lock;
 pub mod screen_memo;
 pub mod settings;
+pub mod shell;
 pub mod tally;
 pub mod tally_csv;
 pub mod totals;

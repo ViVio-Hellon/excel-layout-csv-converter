@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import secrets
 import time
 from pathlib import Path
@@ -111,7 +112,16 @@ class App:
         return handler(request)
 
     def _check(self, request: Request) -> Optional[Response]:
-        """守りの4つ。**通らなかった理由をそのまま返します。**"""
+        """守りの4つ。**通らなかった理由をそのまま返します。**
+
+        **1.28.0 から、守りは Rust 側ただ1つになりました。** この層は
+        exe(`xlcsv-core` の Router)からしか呼ばれず、向こうが合言葉・
+        同一オリジン・画面の占有を先に見ています。二重に見ると、画面の
+        占有を**向こうが持っている**ぶん、こちらが必ず断ってしまいます
+        ── `XLCSV_FRONT_GUARD=1` のときは、見るのをやめます。
+        """
+        if os.environ.get("XLCSV_FRONT_GUARD") == "1":
+            return None
         host = (request.header("host") or "").split(":")[0]
         if host and host not in app_config.allowed_hosts():
             log.warning("Host不一致で拒否: %s", request.header("host"))

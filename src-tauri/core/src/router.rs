@@ -33,6 +33,23 @@ pub struct Shared {
     pub bridge: Arc<Bridge>,
     /// ツールの置き場所(記録の在りかを案内するため)
     pub root: PathBuf,
+    /// 使ってよい画面は1枚(守りは **Rust 側ただ1つ**)
+    pub lock: Arc<crate::screen_lock::ScreenLock>,
+}
+
+impl Shared {
+    pub fn new(bridge: Arc<Bridge>, root: PathBuf) -> Shared {
+        Shared {
+            bridge,
+            root,
+            lock: Arc::new(crate::screen_lock::ScreenLock::default()),
+        }
+    }
+
+    /// 起動ごとの合言葉(本体へ渡しているものと同じ)
+    pub fn token(&self) -> String {
+        self.bridge.token().to_string()
+    }
 }
 
 pub fn router(shared: Shared) -> Router {
@@ -50,8 +67,173 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/client/state", post(client_state_route))
         .route("/api/health", get(health_route))
         .route("/api/screen/tab", get(screen_tab_get).post(screen_tab_post))
+        // 第5段(2): 画面の骨と守りも **Rust が持ちます**
+        .route("/", get(index_route))
+        .route("/favicon.ico", get(favicon_route))
+        .route("/api/screen/claim", post(screen_claim_route))
+        .route("/api/screen/release", post(screen_release_route))
+        .route("/api/alive", post(alive_route))
         .fallback(proxy)
         .with_state(shared)
+}
+
+/// 守り(合言葉・画面の錠・心拍)。**口ごとに、答える前に見ます。**
+///
+/// 1.28.0 から **Rust 側ただ1つ**です(それまでは Python 側の `/api/gate`
+/// を通していました)。本体(Python)はこの exe からしか呼ばれないので、
+/// 向こうの守りは二重になります ── `XLCSV_FRONT_GUARD=1` で外します。
+fn gate(shared: &Shared, request: &Request) -> Option<Response> {
+    let path = request.uri().path().to_string();
+    let head = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    // 合言葉は見出しか、`?t=` でも受けます(Python 側と同じ)
+    let from_query = request
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .find_map(|one| one.strip_prefix("t=").map(str::to_string))
+        .unwrap_or_default();
+    let given = {
+        let found = head("x-tool-token");
+        if found.is_empty() {
+            from_query
+        } else {
+            found
+        }
+    };
+    if let Some(refusal) = crate::guard::check(
+        &path,
+        &head("host"),
+        &head("sec-fetch-site"),
+        &given,
+        &shared.token(),
+        &head(crate::screen_lock::HEADER),
+        shared.lock.as_ref(),
+    ) {
+        let (reason, detail) = refusal.words();
+        crate::log::warn(format!("{path} を断りました: {reason}"));
+        let mut body = serde_json::json!({"ok": false, "reason": reason, "detail": detail});
+        if refusal.screen_lost() {
+            body["screen_lost"] = serde_json::json!(true);
+        }
+        return Some(plain(
+            refusal.status(),
+            "application/json; charset=utf-8",
+            serde_json::to_vec(&body).unwrap_or_default(),
+        ));
+    }
+    None
+}
+
+/// `/` ── 画面。準備中なら**待機画面**を返します
+async fn index_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let token = shared.token();
+    match shared.bridge.phase() {
+        Phase::Started => html(
+            200,
+            crate::shell::render("index.html", &shared.root, &token),
+        ),
+        // 本体がまだなら待たせます(切り替えは待機画面が `/api/health` で見ます)
+        Phase::Starting => html(200, crate::shell::booting(&shared.root, &token)),
+        _ => html(503, failure_page(&shared)),
+    }
+}
+
+/// タブのアイコン。**ブラウザは `data:` を埋めても取りに来ることがあります**
+async fn favicon_route() -> Response {
+    plain(
+        200,
+        "image/svg+xml; charset=utf-8",
+        crate::shell::favicon().into_bytes(),
+    )
+}
+
+/// `/api/screen/claim` ── **これから受け取る**ための口(錠は要りません)
+async fn screen_claim_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let agent = request
+        .headers()
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let claim = shared
+        .lock
+        .claim(found["tab_id"].as_str().unwrap_or(""), &agent);
+    if !claim.ok {
+        crate::log::info(format!("2枚目の画面を断りました: {}", claim.detail));
+        return plain(
+            409,
+            "application/json; charset=utf-8",
+            serde_json::to_vec(&serde_json::json!({
+                "ok": false, "reason": claim.reason, "detail": claim.detail,
+                "retry_after": claim.retry_after,
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    json(serde_json::json!({"ok": true, "screen_id": claim.screen_id}))
+}
+
+/// 閉じたぶんは空けます。**そうしないと、次に開くまで待たされます**
+async fn screen_release_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let screen = request
+        .headers()
+        .get(crate::screen_lock::HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    shared.lock.release(&screen);
+    json(serde_json::json!({"ok": true}))
+}
+
+/// `/api/alive` ── 画面の心拍。**返すのは状態だけ**(合言葉は要りません)
+async fn alive_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let screen = request
+        .headers()
+        .get(crate::screen_lock::HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    // 画面が居るかどうかは、連携契約の合図と同じ仕組みで覚えます
+    let page = found["page"].as_str().unwrap_or("");
+    let leaving =
+        found["leaving"].as_bool().unwrap_or(false) || found["closed"].as_bool().unwrap_or(false);
+    let hidden = found["state"].as_str().unwrap_or("") == "hidden";
+    if !page.is_empty() {
+        crate::control::client_report(page, false, leaving, hidden);
+    }
+    json(serde_json::json!({
+        "ok": true,
+        "screen_ok": shared.lock.beat(&screen),
+        "ready": shared.bridge.phase() == Phase::Started,
+    }))
 }
 
 fn plain(status: u16, kind: &str, body: Vec<u8>) -> Response {
@@ -122,45 +304,15 @@ fn not_ready(shared: &Shared, wants_page: bool) -> Option<Response> {
     None
 }
 
-/// 守り(合言葉・画面の錠・心拍)は **Python 側ただ1つ**です。
-///
-/// Rust が答える口も、答える前にここを通します ── 2か所に書くと、片方だけ
-/// 直したときに片方が緩みます。通らなければ、**向こうの断りをそのまま**
-/// 画面へ返します(言い回しも状態も変わりません)。
-fn pass_gate(shared: &Shared, request: &Request) -> Option<Response> {
-    let bridge = shared.bridge.as_ref();
-    let path = request.uri().path().to_string();
-    match bridge.call("GET", "/api/gate", "", headers_of(request), b"") {
-        Ok(reply) if reply.status == 200 => None,
-        Ok(reply) => {
-            let mut builder = Response::builder().status(reply.status);
-            for (k, v) in &reply.headers {
-                if k.eq_ignore_ascii_case("content-length")
-                    || k.eq_ignore_ascii_case("transfer-encoding")
-                {
-                    continue;
-                }
-                builder = builder.header(k.as_str(), v.as_str());
-            }
-            Some(
-                builder
-                    .body(Body::from(reply.body))
-                    .unwrap_or_else(|_| refuse(500, "応答を組み立てられません", "")),
-            )
-        }
-        Err(reason) => {
-            crate::log::warn(format!("{path} の守りを確かめられません: {reason}"));
-            Some(refuse(503, "本体が答えません", &reason))
-        }
-    }
-}
-
 /// `/api/client/state` ── 画面の生存の合図と「保存していない設定」
 ///
 /// 連携契約 v1 §6・§10: 未保存があるあいだ `--stop` は 3 を返します。
 /// ブラウザ版は、画面が全部閉じられたら自分で終わります。
 /// **錠も守りも要りません**(業務のデータは載りません)。
-async fn client_state_route(request: Request) -> Response {
+async fn client_state_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
     let body = to_bytes(request.into_body(), bridge::MAX_BODY)
         .await
         .unwrap_or_default();
@@ -182,6 +334,9 @@ async fn client_state_route(request: Request) -> Response {
 /// 返します)。画面が見る項目(`ready`・`stage`・`job`・`screen`)は、
 /// 向こうに訊いた答えをそのまま載せます。
 async fn health_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
     let mut found = serde_json::json!({});
     let headers = headers_of(&request);
     if shared.bridge.phase() == Phase::Started {
@@ -208,11 +363,17 @@ async fn health_route(State(shared): State<Shared>, request: Request) -> Respons
 /// ブラウザ版の待ち受けは**ポートが毎回変わる**ので、ブラウザの
 /// `localStorage` は毎回空になります(連携契約 v1 §4)。覚えておく値は
 /// ここ(この端末の置き場所)へ移しました。
-async fn screen_tab_get(State(shared): State<Shared>) -> Response {
+async fn screen_tab_get(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
     json(serde_json::json!({"ok": true, "tab": crate::screen_memo::tab(&shared.root)}))
 }
 
 async fn screen_tab_post(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
     let body = to_bytes(request.into_body(), bridge::MAX_BODY)
         .await
         .unwrap_or_default();
@@ -226,7 +387,7 @@ async fn flash_route(State(shared): State<Shared>, request: Request) -> Response
     if let Some(problem) = not_ready(&shared, false) {
         return problem;
     }
-    if let Some(refusal) = pass_gate(&shared, &request) {
+    if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
     let found = settings::load(&shared.root);
@@ -276,7 +437,7 @@ async fn plate_route(State(shared): State<Shared>, request: Request) -> Response
     if let Some(problem) = not_ready(&shared, false) {
         return problem;
     }
-    if let Some(refusal) = pass_gate(&shared, &request) {
+    if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
     let base = match plate_base(&shared.root) {
@@ -417,7 +578,7 @@ async fn graph_route(State(shared): State<Shared>, request: Request) -> Response
     if let Some(problem) = not_ready(&shared, false) {
         return problem;
     }
-    if let Some(refusal) = pass_gate(&shared, &request) {
+    if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
     let asked = match asked_of(request).await {
@@ -473,7 +634,7 @@ async fn export_route(State(shared): State<Shared>, request: Request) -> Respons
     if let Some(problem) = not_ready(&shared, false) {
         return problem;
     }
-    if let Some(refusal) = pass_gate(&shared, &request) {
+    if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
     let asked = match asked_of(request).await {
@@ -621,7 +782,7 @@ async fn lots_route(State(shared): State<Shared>, request: Request) -> Response 
     if let Some(problem) = not_ready(&shared, false) {
         return problem;
     }
-    if let Some(refusal) = pass_gate(&shared, &request) {
+    if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
     let asked = match asked_of(request).await {
@@ -647,7 +808,7 @@ async fn lots_export_route(State(shared): State<Shared>, request: Request) -> Re
     if let Some(problem) = not_ready(&shared, false) {
         return problem;
     }
-    if let Some(refusal) = pass_gate(&shared, &request) {
+    if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
     let asked = match asked_of(request).await {
@@ -722,7 +883,7 @@ async fn plate_paper_route(State(shared): State<Shared>, request: Request) -> Re
     if let Some(problem) = not_ready(&shared, false) {
         return problem;
     }
-    if let Some(refusal) = pass_gate(&shared, &request) {
+    if let Some(refusal) = gate(&shared, &request) {
         return refusal;
     }
     let base = match plate_base(&shared.root) {
@@ -804,6 +965,9 @@ async fn static_file(axum::extract::Path(path): axum::extract::Path<String>) -> 
 
 /// 残り全部 ── Python へ中継します
 async fn proxy(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
     let bridge = shared.bridge.as_ref();
     let method = request.method().clone();
     let uri = request.uri().clone();
@@ -942,18 +1106,30 @@ pub async fn serve(router: Router, port: u16) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// Python を起こさない Router(中継は「動いていません」になります)
-    fn 試験用() -> Router {
+    /// 試験で使う合言葉。**ASCII です** ── 見出しに入れた日本語は
+    /// そのままでは読み出せません(本物も `bridge::new_token` で ASCII)
+    const 合言葉: &str = "test-token-0123456789";
+
+    fn 試験の共有() -> Shared {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        router(Shared {
-            bridge: Bridge::stopped(root.clone()),
-            root,
-        })
+        Shared::new(Bridge::stopped_with(root.clone(), 合言葉.into()), root)
+    }
+
+    /// 合言葉と画面を持った要求(守りそのものは `守り` の試験で見ます)
+    fn 通る(shared: &Shared, method: &str, path: &str) -> http::request::Builder {
+        let screen = shared.lock.claim("tab-試験", "試験").screen_id;
+        http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("X-Tool-Token", 合言葉)
+            .header(crate::screen_lock::HEADER, screen)
     }
 
     async fn 取る(path: &str) -> http::Response<Vec<u8>> {
-        let request = http::Request::builder().uri(path).body(Vec::new()).unwrap();
-        call(&試験用(), request).await
+        let shared = 試験の共有();
+        let routes = router(shared.clone());
+        let request = 通る(&shared, "GET", path).body(Vec::new()).unwrap();
+        call(&routes, request).await
     }
 
     #[tokio::test]
@@ -1018,10 +1194,9 @@ mod tests {
     /// 画面の合図(連携契約 v1 §6)。**守りも錠も要りません**
     #[tokio::test]
     async fn 画面の合図は本体が動いていなくても受ける() {
-        let routes = 試験用();
-        let request = http::Request::builder()
-            .method("POST")
-            .uri("/api/client/state")
+        let shared = 試験の共有();
+        let routes = router(shared.clone());
+        let request = 通る(&shared, "POST", "/api/client/state")
             .header("Content-Type", "application/json")
             .body(br#"{"page":"ab","dirty":false,"closed":false,"hidden":false}"#.to_vec())
             .unwrap();
@@ -1031,16 +1206,104 @@ mod tests {
         assert_eq!(body["ok"], true);
     }
 
+    /// 守りは **Rust 側ただ1つ**(1.28.0。それまでは Python の `/api/gate`)
+    #[tokio::test]
+    async fn 合言葉が無ければ断る() {
+        let routes = router(試験の共有());
+        let request = http::Request::builder()
+            .uri("/api/settings")
+            .body(Vec::new())
+            .unwrap();
+        let got = call(&routes, request).await;
+        assert_eq!(got.status(), 401);
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["reason"], "この操作は受け付けられません");
+    }
+
+    #[tokio::test]
+    async fn 画面を持っていなければ断る() {
+        let shared = 試験の共有();
+        let routes = router(shared.clone());
+        let request = http::Request::builder()
+            .uri("/api/settings")
+            .header("X-Tool-Token", 合言葉)
+            .body(Vec::new())
+            .unwrap();
+        let got = call(&routes, request).await;
+        assert_eq!(got.status(), 409);
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["screen_lost"], true);
+    }
+
+    #[tokio::test]
+    async fn 画面を受け取って返す() {
+        let shared = 試験の共有();
+        let routes = router(shared.clone());
+        let ask = |tab: &str| {
+            http::Request::builder()
+                .method("POST")
+                .uri("/api/screen/claim")
+                .header("X-Tool-Token", 合言葉)
+                .header("Content-Type", "application/json")
+                .body(format!(r#"{{"tab_id":"{tab}"}}"#).into_bytes())
+                .unwrap()
+        };
+        let got = call(&routes, ask("tab-1")).await;
+        assert_eq!(got.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        let screen = body["screen_id"].as_str().unwrap().to_string();
+        assert!(!screen.is_empty());
+        // **2枚目は断ります**
+        let got = call(&routes, ask("tab-2")).await;
+        assert_eq!(got.status(), 409);
+        // 閉じたら空きます
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/api/screen/release")
+            .header("X-Tool-Token", 合言葉)
+            .header(crate::screen_lock::HEADER, &screen)
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(call(&routes, request).await.status(), 200);
+        assert_eq!(call(&routes, ask("tab-2")).await.status(), 200);
+    }
+
+    /// 心拍は**合言葉を要りません**(切れた画面が黙って死んだ扱いにならないように)
+    #[tokio::test]
+    async fn 心拍は合言葉が無くても通る() {
+        let routes = router(試験の共有());
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/api/alive")
+            .header("Content-Type", "application/json")
+            .body(br#"{"tab":"a","page":"b"}"#.to_vec())
+            .unwrap();
+        let got = call(&routes, request).await;
+        assert_eq!(got.status(), 200);
+        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["screen_ok"], false, "持ち主でなければ偽");
+    }
+
+    #[tokio::test]
+    async fn 画面とアイコンはexeが返す() {
+        let got = 取る("/favicon.ico").await;
+        assert_eq!(got.status(), 200);
+        assert!(String::from_utf8_lossy(got.body()).contains("<svg"));
+        // 本体がまだなら、画面は**理由**を出します(503)
+        let got = 取る("/").await;
+        assert_eq!(got.status(), 503);
+    }
+
     /// 覚えておくタブ(ポートが毎回変わるので localStorage は使えません)
     ///
     /// **置き場所は変えません**(環境変数を使うと、並んで走るほかの試験と
     /// 取り合いになります)。読み書きそのものは `screen_memo` の試験で見ます
     #[tokio::test]
     async fn 覚えておくタブを読み書きできる() {
-        let routes = 試験用();
-        let request = http::Request::builder()
-            .method("POST")
-            .uri("/api/screen/tab")
+        let shared = 試験の共有();
+        let routes = router(shared.clone());
+        let request = 通る(&shared, "POST", "/api/screen/tab")
             .header("Content-Type", "application/json")
             .body(br#"{"tab":"flash"}"#.to_vec())
             .unwrap();
@@ -1061,5 +1324,14 @@ mod tests {
         assert_eq!(got.status(), 503);
         let text = String::from_utf8_lossy(got.body()).to_string();
         assert!(text.contains("<html"), "画面は HTML で返します");
+    }
+}
+
+#[cfg(test)]
+mod 型の確かめ {
+    #[test]
+    fn sharedは送れる() {
+        fn need<T: Send + Sync + 'static>() {}
+        need::<super::Shared>();
     }
 }

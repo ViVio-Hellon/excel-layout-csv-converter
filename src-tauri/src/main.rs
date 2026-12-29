@@ -401,10 +401,7 @@ fn main() {
     // **口は1つ**(`xlcsv-core` の Axum Router)。窓はそれを
     // **ソケットを開かずに**呼びます ── ポートの取り合いもファイアウォールの
     // 警告もありません。ブラウザ版は同じ Router を `serve()` で出します
-    let routes = web::router(web::Shared {
-        bridge: bridge.clone(),
-        root: root.clone(),
-    });
+    let routes = web::router(web::Shared::new(bridge.clone(), root.clone()));
 
     let for_close = bridge.clone();
     let for_setup = bridge.clone();

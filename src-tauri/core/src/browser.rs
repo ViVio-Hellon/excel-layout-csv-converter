@@ -84,10 +84,7 @@ pub fn run_with(root: PathBuf, args: &[String]) -> ! {
     let starter = bridge.clone();
     thread::spawn(move || starter.start());
 
-    let routes = web::router(web::Shared {
-        bridge: bridge.clone(),
-        root: root.clone(),
-    });
+    let routes = web::router(web::Shared::new(bridge.clone(), root.clone()));
     let turn = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

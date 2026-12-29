@@ -14,6 +14,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tests._web import TOKEN, WebCase              # noqa: E402
 
 
+class FrontGuardTests(WebCase):
+    """**守りは Rust 側ただ1つ**(1.28.0)。
+
+    この層(Python)は exe の Router からしか呼ばれません。二重に見ると、
+    画面の占有を向こうが持っているぶん、こちらが必ず断ってしまいます。
+    `XLCSV_FRONT_GUARD=1` のときは見るのをやめます。
+    """
+
+    def test_前に立つ守りがあるときは見ない(self) -> None:
+        import os
+        before = os.environ.get("XLCSV_FRONT_GUARD")
+        os.environ["XLCSV_FRONT_GUARD"] = "1"
+        try:
+            # 合言葉も画面も無しで通ります(向こうが見ているため)
+            status, _data = self.request("GET", "/api/settings", token="")
+            self.assertEqual(status, 200)
+        finally:
+            if before is None:
+                os.environ.pop("XLCSV_FRONT_GUARD", None)
+            else:
+                os.environ["XLCSV_FRONT_GUARD"] = before
+
+    def test_外していなければ今までどおり断る(self) -> None:
+        status, _data = self.request("GET", "/api/settings", token="")
+        self.assertEqual(status, 401)
+
+
 class SecurityTests(WebCase):
     def test_合言葉が無ければ通さない(self) -> None:
         status, _data = self.request("GET", "/api/settings", token="")

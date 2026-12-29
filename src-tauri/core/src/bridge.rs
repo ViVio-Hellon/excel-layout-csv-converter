@@ -110,7 +110,12 @@ impl Bridge {
     /// Python を起こさないままの橋。**起動できないときと試験のため**で、
     /// 中継は「本体が動いていません」になります(待ちません)。
     pub fn stopped(root: PathBuf) -> Arc<Self> {
-        let it = Self::new(root, String::new());
+        Self::stopped_with(root, String::new())
+    }
+
+    /// 合言葉を決めて、止まった状態で作る(試験用)
+    pub fn stopped_with(root: PathBuf, token: String) -> Arc<Self> {
+        let it = Self::new(root, token);
         it.state.lock().expect("状態を見られません").phase = Phase::Ended;
         it
     }
@@ -133,6 +138,11 @@ impl Bridge {
 
     pub fn failure(&self) -> Option<Failure> {
         self.state.lock().unwrap().failure.clone()
+    }
+
+    /// 起動ごとの合言葉。**画面にもこれを渡します**(守りは Rust 側ただ1つ)
+    pub fn token(&self) -> &str {
+        &self.token
     }
 
     pub fn python(&self) -> String {
@@ -239,6 +249,9 @@ impl Bridge {
             // 入る `window.APP.token` も同じものになり、画面から来た要求を
             // そのまま通せます(渡さないと、画面が自分の画面を受け取れません)
             .env("XLCSV_TOKEN", &self.token)
+            // 守りは **Rust 側ただ1つ**(1.28.0)。本体はこの exe からしか
+            // 呼ばれないので、向こうでもう一度見ると二重になります
+            .env("XLCSV_FRONT_GUARD", "1")
             // 窓(この exe)の番号。`stop.bat` が「閉じて」と頼む相手です
             // ── Python の親は `py.exe` のこともあるので、親の番号では
             // なくこれを渡します(`bridge.py` の `exe_pid`)
