@@ -327,6 +327,8 @@ pub struct SheetResult {
     pub last_row: u32,
     pub skipped: String,
     pub note: String,
+    /// 材料の種類(シート / CSV(集計) / CSV(集計明細) …)。**画面の一覧に出ます**
+    pub kind: String,
 }
 
 impl SheetResult {
@@ -386,6 +388,7 @@ pub fn take_sheet(
     let mut result = SheetResult {
         file: file_name.to_string(),
         sheet: sheet.name.clone(),
+        kind: "シート".into(),
         date: sheet_date(&sheet.name),
         line: if line.is_empty() {
             line_name(&sheet_line(&sheet.name))
@@ -605,6 +608,102 @@ pub struct Tally {
     pub sheets: Vec<SheetResult>,
     pub errors: Vec<(String, String)>,
     pub any_sheet: bool,
+}
+
+/// 日付の並べ替え用。**読めない書き方は後ろへ回します**(前の版と同じ)
+fn sort_key(text: &str) -> (u8, String) {
+    match stamp_of(text) {
+        // `2026年8月26日` → `2026.08.26`(`stamp_of` が整えます)
+        Some(stamp) => (0, stamp),
+        None => (1, text.to_string()),
+    }
+}
+
+impl Tally {
+    /// 拾ったシート(飛ばさなかったもの)
+    pub fn taken(&self) -> Vec<&SheetResult> {
+        self.sheets.iter().filter(|one| one.taken()).collect()
+    }
+
+    /// 拾った日付を、出てきた順に(重複なし)。**行から採ります**
+    pub fn dates(&self) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for row in &self.rows {
+            if let Some(day) = row.first() {
+                if !day.is_empty() && !found.contains(day) {
+                    found.push(day.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// 拾ったけれど言っておくこと。**黙って飲み込みません**
+    pub fn notes(&self) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for one in &self.sheets {
+            if !one.note.is_empty() && !found.contains(&one.note) {
+                found.push(one.note.clone());
+            }
+        }
+        found
+    }
+
+    /// シート名の条件だけで外れたものがあるか(言い添えるため)
+    pub fn name_skipped(&self) -> bool {
+        self.sheets
+            .iter()
+            .any(|one| one.skipped.contains(NAME_MARK))
+    }
+
+    fn tail(&self) -> String {
+        let mut notes = self.notes();
+        if self.any_sheet {
+            // **黙って広げません。** VBAは機側のシートだけを見ます
+            notes.insert(
+                0,
+                "機側以外のシートも読みました(VBAは名前に「_機側」を含むシートだけ見ます)"
+                    .to_string(),
+            );
+        }
+        if self.rows.is_empty() && self.name_skipped() {
+            // **1行も拾えなかったときだけ**言います
+            notes.push(
+                "機側以外のシートばかりでした ──「機側以外のシートも読む」を入れると、同じ様式なら読めます"
+                    .to_string(),
+            );
+        }
+        if notes.is_empty() {
+            String::new()
+        } else {
+            format!("。{}", notes.join("。"))
+        }
+    }
+
+    /// 画面と記録に出す1行(前の版の `Tally.summary` と同じ字)
+    pub fn summary(&self) -> String {
+        if self.rows.is_empty() {
+            return format!("拾える行がありませんでした{}", self.tail());
+        }
+        let mut days = self.dates();
+        days.sort_by_key(|one| sort_key(one));
+        let span = if days.len() > 1 {
+            format!("{} 〜 {}", days[0], days[days.len() - 1])
+        } else {
+            days.first().cloned().unwrap_or_default()
+        };
+        format!(
+            "{} シートから {} 行{}{}",
+            self.taken().len(),
+            self.rows.len(),
+            if span.is_empty() {
+                String::new()
+            } else {
+                format!("({span})")
+            },
+            self.tail()
+        )
+    }
 }
 
 /// ブックを順に読み、1枚の表にする(**ブックだけ**。CSVの積み増しはまだ

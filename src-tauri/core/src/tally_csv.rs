@@ -105,6 +105,14 @@ fn by_code(code: &str) -> (String, String, String, String, String) {
     )
 }
 
+/// 記号 → 内訳名の表を、**記号だけの鍵**で作ります(停止内訳CSV・参照用マスタから)
+pub fn names_by_code(codes: &std::collections::BTreeMap<String, String>) -> StopNames {
+    codes
+        .iter()
+        .map(|(code, label)| (by_code(code), label.clone()))
+        .collect()
+}
+
 /// 名前(内訳)が空でよい記号か(分類1・内訳番号99)。全角の `９９` も同じに見ます
 pub fn blank_name_ok(code: &str) -> bool {
     use unicode_normalization::UnicodeNormalization;
@@ -322,17 +330,25 @@ pub fn take_csv(
     for line in ["LS", "HVC"] {
         let want = headers_for(line, coil);
         if head.len() >= want.len() && head[..want.len()] == want[..] {
+            let mut result = result;
+            result.kind = "CSV(集計)".into();
             return take_tallied(path, grid, result, coil);
         }
     }
     // シートをCSVで保存したもの
     if head.first().map(String::as_str) == Some(MARK_VALUE) {
+        let mut result = result;
+        result.kind = "CSV(シート)".into();
         return take_grid_sheet(path, grid, result, coil);
     }
 
     match csv_kind(head) {
-        DETAIL_CSV => take_detail_csv(grid, result, stop_names, coil),
+        DETAIL_CSV => {
+            result.kind = "CSV(集計明細)".into();
+            take_detail_csv(grid, result, stop_names, coil)
+        }
         STOPS_CSV => {
+            result.kind = "CSV(停止内訳)".into();
             result.note = "停止の記号→内訳名として使いました\
                            (集計の行は集計明細CSVかブックから拾います)"
                 .into();

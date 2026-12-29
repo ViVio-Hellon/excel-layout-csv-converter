@@ -325,6 +325,11 @@ pub fn set_exit_hook(f: impl Fn() + Send + Sync + 'static) {
     *cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
 }
 
+/// 画面から「アプリを終了」を押されたときの終わり方(登録された手順)
+pub fn shutdown() {
+    run_exit_hook();
+}
+
 fn run_exit_hook() {
     if let Some(cell) = EXIT_HOOK.get() {
         if let Some(f) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {

@@ -67,6 +67,22 @@ pub fn router(shared: Shared) -> Router {
         .route("/api/client/state", post(client_state_route))
         .route("/api/health", get(health_route))
         .route("/api/screen/tab", get(screen_tab_get).post(screen_tab_post))
+        // 第5段(2): 設定部(読み書き・開く・配布設定)
+        .route("/api/settings", get(settings_get).post(settings_post))
+        .route("/api/open", post(open_route))
+        .route("/api/distribution", post(distribution_route))
+        // 第5段(2): 取り込みと仕事
+        .route("/api/input", get(input_list))
+        .route("/api/input/scan", post(input_scan))
+        .route("/api/input/begin", post(input_begin))
+        .route("/api/input/add", post(input_add))
+        .route("/api/input/dropped", post(input_dropped))
+        .route("/api/input/clear", post(input_clear))
+        .route("/api/job", get(job_status))
+        .route("/api/job/start", post(job_start))
+        .route("/api/job/cancel", post(job_cancel))
+        .route("/api/diagnostics", get(diagnostics_route))
+        .route("/api/shutdown", post(shutdown_route))
         // 第5段(2): 画面の骨と守りも **Rust が持ちます**
         .route("/", get(index_route))
         .route("/favicon.ico", get(favicon_route))
@@ -380,6 +396,561 @@ async fn screen_tab_post(State(shared): State<Shared>, request: Request) -> Resp
     let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
     let tab = crate::screen_memo::remember(&shared.root, found["tab"].as_str().unwrap_or(""));
     json(serde_json::json!({"ok": true, "tab": tab}))
+}
+
+/// `/api/diagnostics` ── 調べるときの1枚
+async fn diagnostics_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    json(serde_json::json!({
+        "ok": true,
+        "text": crate::check_report::describe(&shared.root),
+        "pid": std::process::id(),
+        "logs": crate::log::paths(&shared.root),
+        "local_root": place::local_root(&shared.root).display().to_string(),
+        "config_error": crate::check_report::load_error(&shared.root),
+        "version_problem": "",
+        "version_note": "",
+        "intake": crate::intake::folder(&shared.root, crate::intake::CONVERT)
+            .display().to_string(),
+        "screen": shared.lock.status(),
+        "job": crate::jobs::runner().snapshot(),
+    }))
+}
+
+/// `/api/shutdown` ── **出どころと、実行中かを確かめてから**終わります。
+///
+/// 止めてよいのは「いま使っている画面」だけです(`stop.bat` は exe の
+/// `--stop` を通るので、この口は使いません ── 連携契約 v1 §6)。
+async fn shutdown_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let screen = request
+        .headers()
+        .get(crate::screen_lock::HEADER)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let by_screen = shared.lock.holds(&screen);
+    let body = body_json(request).await;
+    if !by_screen {
+        crate::log::warn("停止を断りました(出どころを確かめられません)");
+        return refuse(
+            403,
+            "停止できません",
+            "この操作の出どころを確かめられません。いま使っている画面か、stop.bat から止めてください",
+        );
+    }
+    let runner = crate::jobs::runner();
+    let force = body["force"].as_bool().unwrap_or(false);
+    if runner.running() && !force {
+        let job = runner.snapshot();
+        return plain(
+            409,
+            "application/json; charset=utf-8",
+            serde_json::to_vec(&serde_json::json!({
+                "ok": false, "running": true, "reason": "変換中です",
+                "detail": format!("{}/{} 本まで進んでいます。中止して終了しますか?",
+                                  job["done"], job["total"]),
+            }))
+            .unwrap_or_default(),
+        );
+    }
+    if runner.running() {
+        runner.cancel();
+    }
+    crate::log::info("停止を受け付けました(画面)");
+    // 終わり方は連携契約の仕組みに任せます(窓を閉じる・待ち受けを止める)
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        crate::control::finish();
+        crate::control::shutdown();
+    });
+    json(serde_json::json!({"ok": true}))
+}
+
+/// 一度に受けられる本数(`config/app.json` の `limits.max_files`)
+fn max_files(root: &Path) -> usize {
+    crate::app_config::conf(root)["limits"]["max_files"]
+        .as_u64()
+        .unwrap_or(100) as usize
+}
+
+/// 1本の大きさの上限
+fn max_file_bytes(root: &Path) -> usize {
+    crate::app_config::conf(root)["limits"]["max_file_mb"]
+        .as_u64()
+        .unwrap_or(50) as usize
+        * 1024
+        * 1024
+}
+
+/// どちらの受け取り置き場か。**知らない名前なら断ります**
+fn intake_of(
+    request: &Request,
+    body: &serde_json::Value,
+) -> Option<&'static crate::intake::Intake> {
+    let head = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let from_query = request
+        .uri()
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .find_map(|one| one.strip_prefix("kind=").map(str::to_string))
+        .unwrap_or_default();
+    let kind = body["kind"]
+        .as_str()
+        .map(str::to_string)
+        .filter(|one| !one.is_empty())
+        .unwrap_or_else(|| {
+            if from_query.is_empty() {
+                head("x-intake")
+            } else {
+                from_query
+            }
+        });
+    crate::intake::get(&kind)
+}
+
+fn unknown_intake() -> Response {
+    refuse(
+        400,
+        "知らない受け取り先です",
+        &format!(
+            "使えるのは {} と {} です",
+            crate::intake::CONVERT,
+            crate::intake::TALLY
+        ),
+    )
+}
+
+/// `/api/input` ── いま受け取っているもの
+async fn input_list(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let Some(store) = intake_of(&request, &serde_json::Value::Null) else {
+        return unknown_intake();
+    };
+    json(serde_json::json!({
+        "ok": true, "kind": store.kind,
+        "names": store.names(&shared.root), "count": store.count(&shared.root),
+        "suffixes": store.suffixes.iter().map(|one| format!(".{one}")).collect::<Vec<_>>(),
+        "limit": max_files(&shared.root),
+    }))
+}
+
+/// `/api/input/scan` ── 指したフォルダに何本あるかを**押す前に**見せます
+async fn input_scan(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let body = body_json(request).await;
+    let found = settings::load(&shared.root);
+    let folder = body["folder"]
+        .as_str()
+        .map(str::to_string)
+        .filter(|one| !one.is_empty())
+        .unwrap_or_else(|| found.get("input_dir").to_string());
+    if folder.is_empty() {
+        return json(serde_json::json!({
+            "ok": true, "count": 0, "names": [], "message": "入力フォルダが未設定です",
+        }));
+    }
+    let path = match settings::resolve(&shared.root, &folder) {
+        Ok(path) => path,
+        Err(reason) => {
+            return json(serde_json::json!({
+                "ok": false, "count": 0, "names": [], "message": reason,
+            }))
+        }
+    };
+    let books = crate::run::gather(std::slice::from_ref(&path));
+    let limit = max_files(&shared.root);
+    let over = books.len() > limit;
+    let message = if over {
+        format!(
+            "{} 本見つかりました ── 一度に読めるのは {limit} 本までです。フォルダを分けてください",
+            books.len()
+        )
+    } else {
+        format!("{} 本見つかりました", books.len())
+    };
+    json(serde_json::json!({
+        "ok": !over, "count": books.len(), "over": over, "limit": limit,
+        "names": books.iter().take(limit).map(|one| one.file_name()
+            .map(|x| x.to_string_lossy().to_string()).unwrap_or_default())
+            .collect::<Vec<_>>(),
+        "message": message,
+    }))
+}
+
+/// `/api/input/begin` ── 新しく受け取り始めます(前の組は消します)
+async fn input_begin(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    if crate::jobs::runner().running() {
+        return refuse(200, "実行中は受け取れません", "終わるまで待ってください");
+    }
+    let body = body_json(request).await;
+    let Some(store) = intake_of_body(&body) else {
+        return unknown_intake();
+    };
+    store.begin(&shared.root);
+    json(serde_json::json!({
+        "ok": true, "kind": store.kind, "count": 0, "limit": max_files(&shared.root),
+    }))
+}
+
+/// `/api/input/add` ── 放り込まれた1本。**中身をそのまま本文で受けます**
+async fn input_add(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    if crate::jobs::runner().running() {
+        return refuse(200, "実行中は受け取れません", "終わるまで待ってください");
+    }
+    let name = request
+        .headers()
+        .get("x-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode)
+        .unwrap_or_default();
+    let Some(store) = intake_of(&request, &serde_json::Value::Null) else {
+        return unknown_intake();
+    };
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    match store.add(
+        &shared.root,
+        &name,
+        &body,
+        max_files(&shared.root),
+        max_file_bytes(&shared.root),
+    ) {
+        Ok(saved) => json(serde_json::json!({
+            "ok": true, "name": saved, "kind": store.kind,
+            "count": store.count(&shared.root), "limit": max_files(&shared.root),
+        })),
+        Err(message) => json(serde_json::json!({
+            "ok": false, "message": message, "kind": store.kind,
+            "count": store.count(&shared.root),
+        })),
+    }
+}
+
+/// `/api/input/dropped` ── **落とされたファイルの本当の場所**(窓だけ)
+async fn input_dropped(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    if crate::jobs::runner().running() {
+        return refuse(200, "実行中は受け取れません", "終わるまで待ってください");
+    }
+    let body = body_json(request).await;
+    let Some(store) = intake_of_body(&body) else {
+        return unknown_intake();
+    };
+    let paths: Vec<String> = body["paths"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|one| one.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return json(serde_json::json!({
+            "ok": false, "message": "場所が空です", "kind": store.kind,
+            "count": store.count(&shared.root),
+        }));
+    }
+    match store.use_paths(&shared.root, &paths, max_files(&shared.root)) {
+        Ok(found) => {
+            crate::log::info(format!("落とし込み(写さずに読みます): {} 本", found.len()));
+            json(serde_json::json!({
+                "ok": true, "kind": store.kind, "count": found.len(),
+                "names": found.iter().map(|one| one.file_name()
+                    .map(|x| x.to_string_lossy().to_string()).unwrap_or_default())
+                    .collect::<Vec<_>>(),
+                "in_place": true, "limit": max_files(&shared.root),
+            }))
+        }
+        Err(message) => json(serde_json::json!({
+            "ok": false, "message": message, "kind": store.kind,
+            "count": store.count(&shared.root),
+        })),
+    }
+}
+
+/// `/api/input/clear` ── 片づけます
+async fn input_clear(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    if crate::jobs::runner().running() {
+        return refuse(200, "実行中は片づけられません", "終わるまで待ってください");
+    }
+    let body = body_json(request).await;
+    let Some(store) = intake_of_body(&body) else {
+        return unknown_intake();
+    };
+    store.clear(&shared.root);
+    json(serde_json::json!({"ok": true, "kind": store.kind, "count": 0}))
+}
+
+/// `/api/job` ── いまの進み具合
+async fn job_status(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    json(serde_json::json!({"ok": true, "job": crate::jobs::runner().snapshot()}))
+}
+
+/// `/api/job/start` ── 始めます(変換タブ / 機側データ集計タブ)
+async fn job_start(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let body = body_json(request).await;
+    let found = settings::load(&shared.root);
+    let dry_run = body["dry_run"].as_bool().unwrap_or(false);
+    let runner = crate::jobs::runner();
+    let limit = max_files(&shared.root);
+
+    if body["tab"].as_str().unwrap_or("convert") == "tally" {
+        // 機側データ集計タブ。**変換はしません**(4本組CSVは出ません)
+        if found.get("output_dir").is_empty() && !dry_run {
+            return refuse(
+                400,
+                "設定を確かめてください",
+                "出力先フォルダが未設定です(設定部で指定してください)",
+            );
+        }
+        let Some(store) = crate::intake::get(crate::intake::TALLY) else {
+            return unknown_intake();
+        };
+        let sources = store.files(&shared.root);
+        return match runner.start_tally(
+            &shared.root,
+            sources,
+            &found,
+            dry_run,
+            body["any_sheet"].as_bool().unwrap_or(false),
+            limit,
+        ) {
+            Ok(job) => json(serde_json::json!({"ok": true, "job": job})),
+            Err(reason) => refuse(400, "始められません", &reason),
+        };
+    }
+
+    let source = body["source"].as_str().unwrap_or("intake").to_string();
+    let mut problems = settings::problems(&shared.root, &found, source == "folder");
+    if dry_run {
+        // 書かないので、出力先は要りません
+        problems.retain(|one| !one.contains("出力先"));
+    }
+    if !problems.is_empty() {
+        return refuse(400, "設定を確かめてください", &problems.join("／"));
+    }
+    let books = if source == "folder" {
+        match settings::resolve(&shared.root, found.get("input_dir")) {
+            Ok(path) => crate::run::gather(std::slice::from_ref(&path)),
+            Err(reason) => return refuse(400, "設定を確かめてください", &reason),
+        }
+    } else {
+        match crate::intake::get(crate::intake::CONVERT) {
+            Some(store) => store.files(&shared.root),
+            None => return unknown_intake(),
+        }
+    };
+    match runner.start(
+        &shared.root,
+        books,
+        &found,
+        dry_run,
+        body["tally"].as_bool().unwrap_or(false),
+        limit,
+    ) {
+        Ok(job) => json(serde_json::json!({"ok": true, "job": job})),
+        Err(reason) => refuse(400, "始められません", &reason),
+    }
+}
+
+/// `/api/job/cancel` ── 中止を頼みます(**読み取り中だけ効きます**)
+async fn job_cancel(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let runner = crate::jobs::runner();
+    let accepted = runner.cancel();
+    json(serde_json::json!({
+        "ok": true, "accepted": accepted, "job": runner.snapshot(),
+    }))
+}
+
+/// 本文を JSON として読む(空なら `null`)
+async fn body_json(request: Request) -> serde_json::Value {
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null)
+}
+
+/// 本文の `kind` から受け取り置き場を選ぶ
+fn intake_of_body(body: &serde_json::Value) -> Option<&'static crate::intake::Intake> {
+    crate::intake::get(body["kind"].as_str().unwrap_or(""))
+}
+
+/// `%E6%97%A5` のような符号を戻します(名前は見出しに入って来ます)
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%' && at + 2 < bytes.len() {
+            if let Ok(one) = u8::from_str_radix(&text[at + 1..at + 3], 16) {
+                out.push(one);
+                at += 3;
+                continue;
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// 設定部が画面へ返すもの。**経路2つで同じ形**にするため1か所で組みます
+fn settings_payload(shared: &Shared, message: &str) -> serde_json::Value {
+    let found = settings::load(&shared.root);
+    let (status, _picked) = crate::stop_reasons::read(&shared.root, &found);
+    serde_json::json!({
+        "ok": true,
+        "settings": found.as_json(),
+        "paths": settings::describe_paths(&shared.root, &found),
+        "message": message,
+        "problems": settings::problems(&shared.root, &found, false),
+        // **停止内訳がどこから読めたか**も返します(出どころが2つあるので)
+        "stop_reasons": status.as_json(),
+        "logs": crate::log::paths(&shared.root),
+        // 配布設定(配った先で使う値)。**どの値が配布設定から来たか**も入っています
+        "distribution": crate::distribution::state(&shared.root, &found),
+    })
+}
+
+/// `/api/settings` ── 読む
+async fn settings_get(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    json(settings_payload(&shared, ""))
+}
+
+/// `/api/settings` ── 書く(**変換中は変えられません**)
+async fn settings_post(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    if crate::jobs::runner().running() {
+        return refuse(
+            200,
+            "変換中は設定を変えられません",
+            "終わるまで待つか、中止してください",
+        );
+    }
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    let values: serde_json::Value =
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let saved = settings::save(&shared.root, &values);
+    crate::log::info(format!("設定を保存しました: {}", saved.as_json()));
+    json(settings_payload(&shared, "保存しました"))
+}
+
+/// `/api/open` ── 出力先やログのフォルダを開く。
+///
+/// 開けるのは**このアプリが知っている場所だけ**です(画面から渡された道を
+/// そのまま開くと、任意の場所を開かせる隙になります)。
+async fn open_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let what = found["what"].as_str().unwrap_or("out").to_string();
+    let settings = settings::load(&shared.root);
+    let target = match what.as_str() {
+        "out" => settings::resolve(&shared.root, settings.get("output_dir")),
+        "input" => settings::resolve(&shared.root, settings.get("input_dir")),
+        "logs" => Ok(crate::log::folder(&shared.root)),
+        other => return refuse(400, "開けない場所です", other),
+    };
+    let target = match target {
+        Ok(path) => path,
+        Err(reason) => return refuse(400, "場所が決まっていません", &reason),
+    };
+    if !target.is_dir() {
+        return refuse(400, "まだありません", &target.display().to_string());
+    }
+    if let Err(reason) = crate::place::open_folder(&target) {
+        return refuse(500, "開けませんでした", &reason);
+    }
+    json(serde_json::json!({"ok": true, "opened": target.display().to_string()}))
+}
+
+/// `/api/distribution` ── 配布設定を**書き出す・読み込み直す・消す**
+async fn distribution_route(State(shared): State<Shared>, request: Request) -> Response {
+    if let Some(refusal) = gate(&shared, &request) {
+        return refusal;
+    }
+    if crate::jobs::runner().running() {
+        return refuse(
+            200,
+            "変換中は配布設定を変えられません",
+            "終わるまで待つか、中止してください",
+        );
+    }
+    let body = to_bytes(request.into_body(), bridge::MAX_BODY)
+        .await
+        .unwrap_or_default();
+    let found: serde_json::Value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+    let what = found["what"].as_str().unwrap_or("").to_string();
+    let result = match what.as_str() {
+        "export" => {
+            let items: Option<Vec<String>> = found["items"].as_array().map(|list| {
+                list.iter()
+                    .filter_map(|one| one.as_str().map(str::to_string))
+                    .collect()
+            });
+            crate::distribution::export(&shared.root, items.as_deref())
+        }
+        "reload" => crate::distribution::reload_now(&shared.root),
+        "forget" => crate::distribution::forget(&shared.root),
+        other => return refuse(400, "できない操作です", other),
+    };
+    crate::log::info(format!(
+        "配布設定: {what} → {}",
+        result["message"].as_str().unwrap_or("")
+    ));
+    let mut payload = settings_payload(&shared, result["message"].as_str().unwrap_or(""));
+    payload["ok"] = serde_json::json!(result["ok"].as_bool().unwrap_or(false));
+    payload["distribution_result"] = result;
+    json(payload)
 }
 
 /// `/api/flash` ── ライン速報(**Rust が答えます**。読むだけ)
@@ -1169,13 +1740,20 @@ mod tests {
         }
     }
 
+    /// 第5段(2): 画面の口は**本体(Python)が居なくても**答えます
     #[tokio::test]
-    async fn 本体が動いていなければapiは断る() {
-        // 中継する口(業務のデータを返すもの)は断ります
-        let got = 取る("/api/job").await;
-        assert_eq!(got.status(), 503);
-        let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
-        assert_eq!(body["ok"], false);
+    async fn 画面の口はpythonが居なくても答える() {
+        for path in [
+            "/api/job",
+            "/api/settings",
+            "/api/input",
+            "/api/diagnostics",
+        ] {
+            let got = 取る(path).await;
+            assert_eq!(got.status(), 200, "{path}");
+            let body: serde_json::Value = serde_json::from_slice(got.body()).unwrap();
+            assert_eq!(body["ok"], true, "{path}");
+        }
     }
 
     /// 連携契約 v1 §4: ランチャーは `app_id` と `pid` で確かめるので、

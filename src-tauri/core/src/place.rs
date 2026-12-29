@@ -41,6 +41,29 @@ pub fn log_hint(root: &Path) -> String {
     local_root(root).join("logs").display().to_string()
 }
 
+/// フォルダをエクスプローラーで開く。**開けなければ理由を返します**
+///
+/// 開くのは呼ぶ側が確かめた場所だけです(画面から渡された道をそのまま
+/// 開くと、任意の場所を開かせる隙になります)。
+pub fn open_folder(target: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let tried = std::process::Command::new("explorer.exe")
+        .arg(target)
+        .spawn()
+        .map(|_| ());
+    #[cfg(target_os = "macos")]
+    let tried = std::process::Command::new("open")
+        .arg(target)
+        .spawn()
+        .map(|_| ());
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let tried = std::process::Command::new("xdg-open")
+        .arg(target)
+        .spawn()
+        .map(|_| ());
+    tried.map_err(|reason| reason.to_string())
+}
+
 /// **2つ目を起動させない**ための錠(OS のファイルロック)。取れたら握ったまま返します。
 ///
 /// 多重起動の防止は `tauri-plugin-single-instance` がしますが、その仕組みは

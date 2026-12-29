@@ -42,9 +42,113 @@ fn tool_name(root: &Path) -> String {
         .unwrap_or_else(|| "ExcelCsvConverter".into())
 }
 
+/// 指した置き場所へ書けなかったときの断り(空なら何も起きていません)
+static NOTE: OnceLock<Mutex<String>> = OnceLock::new();
+/// いま書いている場所(**ツール名のフォルダまで**)
+static FOLDER: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn note_cell() -> &'static Mutex<String> {
+    NOTE.get_or_init(|| Mutex::new(String::new()))
+}
+
+fn folder_cell() -> &'static Mutex<Option<PathBuf>> {
+    FOLDER.get_or_init(|| Mutex::new(None))
+}
+
 /// 書き先を決めます。**書けない場所でも落ちません**(黙って記録しないだけ)。
 pub fn start(root: &Path) {
     start_at(&place::local_root(root).join("logs"), &tool_name(root));
+}
+
+/// いまログを書いている場所。設定で変えた先があればそちら
+pub fn folder(root: &Path) -> PathBuf {
+    folder_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| place::local_root(root).join("logs"))
+}
+
+/// 指した場所へ書けなかった断り
+pub fn note() -> String {
+    note_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// 画面とエラー表示に出す「どこを見ればよいか」(前の版の `log_paths`)
+pub fn paths(root: &Path) -> serde_json::Value {
+    let tool = tool_name(root);
+    let where_ = folder(root);
+    serde_json::json!({
+        "folder": where_.display().to_string(),
+        "tool": tool,
+        "launcher": where_.join(format!("{tool}_launcher.log")).display().to_string(),
+        "app": where_.join(format!("{tool}_app.log")).display().to_string(),
+        "error": where_.join(format!("{tool}_error.log")).display().to_string(),
+        "shell": where_.join(format!("{tool}_shell.log")).display().to_string(),
+        "note": note(),
+        "default": place::local_root(root).join("logs").display().to_string(),
+    })
+}
+
+/// ログの置き場所を変える。**戻りは断りの言葉**(空なら成功)。
+///
+/// 書けるかどうかを**その場で試します**(試し書きして消す)── 書けない
+/// 場所を黙って受けると、以後のログがどこにも残りません。共有が落ちて
+/// いた・権限が無い、といったときはこの端末の置き場所へ戻し、その理由を
+/// 画面(設定部・診断情報)に残します。
+pub fn use_folder(root: &Path, text: &str) -> String {
+    let tool = tool_name(root);
+    let want = crate::settings::clean(text);
+    let mut target: Option<PathBuf> = None;
+    if !want.is_empty() {
+        let mut path = match crate::settings::resolve(root, &want) {
+            Ok(path) => path,
+            Err(reason) => {
+                return fall_back(root, &tool, &format!("{want}: {reason}"));
+            }
+        };
+        // **ツール名のフォルダを1つ作って、その中へ出します**(共有の
+        // 掃き出し先は何本ものツールで共用されます)。既にツール名なら重ねません
+        if path
+            .file_name()
+            .map(|one| one.to_string_lossy().to_string())
+            != Some(tool.clone())
+        {
+            path = path.join(&tool);
+        }
+        if let Err(reason) = std::fs::create_dir_all(&path) {
+            return fall_back(root, &tool, &format!("{want}: {reason}"));
+        }
+        // 試すのは**実際に書く場所**です(親だけ試すと気づけません)
+        let probe = path.join(".write-test");
+        if let Err(reason) = std::fs::write(&probe, b"") {
+            return fall_back(root, &tool, &format!("{want}: {reason}"));
+        }
+        let _ = std::fs::remove_file(&probe);
+        target = Some(path);
+    }
+    *folder_cell().lock().unwrap_or_else(|e| e.into_inner()) = target.clone();
+    note_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    start_at(
+        &target.unwrap_or_else(|| place::local_root(root).join("logs")),
+        &tool,
+    );
+    String::new()
+}
+
+fn fall_back(root: &Path, tool: &str, why: &str) -> String {
+    let said = format!("ログの置き場所へ書けないので、ローカル領域に出しています({why})");
+    *folder_cell().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *note_cell().lock().unwrap_or_else(|e| e.into_inner()) = said.clone();
+    start_at(&place::local_root(root).join("logs"), tool);
+    warn(&said);
+    said
 }
 
 /// 書き先を名指しして決めます(試験はこちら ── 環境変数を触ると、
