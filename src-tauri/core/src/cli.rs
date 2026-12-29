@@ -431,6 +431,22 @@ pub fn compare_into(out: &mut Report, old_dir: &Path, new_dir: &Path) -> i32 {
 }
 
 /// `--convert`。窓を出さずに変換します
+/// `--convert` の注文(**前の版の `convert.py` と同じことができます**)
+#[derive(Debug, Default, Clone)]
+pub struct Order {
+    pub books: Vec<PathBuf>,
+    pub out: PathBuf,
+    pub line: String,
+    pub stop_csv: Option<PathBuf>,
+    pub log: Option<PathBuf>,
+    /// 書かずに、読めるか・数が合うかだけ見る(`--check`)
+    pub dry_run: bool,
+    /// 機側データ集計(VBAと同じ転記)も出す(`--tally`)
+    pub tally: bool,
+    /// シート名の `_機側` を問わずに読む(`--any-sheet`)
+    pub any_sheet: bool,
+}
+
 pub fn convert(
     root: &Path,
     books: &[PathBuf],
@@ -439,6 +455,27 @@ pub fn convert(
     stop_csv: Option<&Path>,
     log: Option<&Path>,
 ) -> i32 {
+    convert_order(
+        root,
+        &Order {
+            books: books.to_vec(),
+            out: out.to_path_buf(),
+            line: line.to_string(),
+            stop_csv: stop_csv.map(Path::to_path_buf),
+            log: log.map(Path::to_path_buf),
+            ..Order::default()
+        },
+    )
+}
+
+/// 注文どおりに変換する。
+///
+/// 終了コードは前の版と同じです: **0 = 全部読めて数も合った /
+/// 1 = 読めなかったものがある / 2 = 読めたが数がシートと合わない**。
+pub fn convert_order(root: &Path, order: &Order) -> i32 {
+    let (books, out, line) = (&order.books, order.out.as_path(), order.line.as_str());
+    let (stop_csv, log) = (order.stop_csv.as_deref(), order.log.as_deref());
+    let dry_run = order.dry_run;
     let mut report = Report::default();
     if books.is_empty() {
         println!("--books にブックのフォルダを渡してください");
@@ -446,32 +483,40 @@ pub fn convert(
     }
     let coil = crate::tally::coil_lines(root);
     let mut said: Vec<String> = Vec::new();
-    let found = crate::run::convert(books, out, line, false, stop_csv, &coil, |one, at, all| {
-        // **画面には検算の中身まで**出します(数が入るので、ファイルには書きません)
-        println!(
-            "{at}/{all} {} {}",
-            one.name,
-            if one.ok() {
-                format!(
-                    "読めました({}ページ {}行) {}",
-                    one.pages,
-                    one.rows,
-                    one.verify.summary()
-                )
-            } else {
-                format!("読めませんでした: {}", one.error)
-            }
-        );
-        said.push(format!(
-            "{at}/{all} {} {}",
-            one.name,
-            if one.ok() {
-                format!("読めました({}ページ {}行)", one.pages, one.rows)
-            } else {
-                "読めませんでした".to_string()
-            }
-        ));
-    });
+    let found = crate::run::convert(
+        books,
+        out,
+        line,
+        dry_run,
+        stop_csv,
+        &coil,
+        |one, at, all| {
+            // **画面には検算の中身まで**出します(数が入るので、ファイルには書きません)
+            println!(
+                "{at}/{all} {} {}",
+                one.name,
+                if one.ok() {
+                    format!(
+                        "読めました({}ページ {}行) {}",
+                        one.pages,
+                        one.rows,
+                        one.verify.summary()
+                    )
+                } else {
+                    format!("読めませんでした: {}", one.error)
+                }
+            );
+            said.push(format!(
+                "{at}/{all} {} {}",
+                one.name,
+                if one.ok() {
+                    format!("読めました({}ページ {}行)", one.pages, one.rows)
+                } else {
+                    "読めませんでした".to_string()
+                }
+            ));
+        },
+    );
     for text in said {
         report.lines_push(text);
     }
@@ -482,8 +527,35 @@ pub fn convert(
         found.files.len(),
         found.verified().len(),
         found.written.len(),
-        out.display()
+        if dry_run {
+            "(確かめるだけなので書いていません)".to_string()
+        } else {
+            out.display().to_string()
+        }
     ));
+    // **機側データ集計も出す**(`--tally`。VBAと同じ転記。変換とは別の出口)
+    if order.tally {
+        let names = crate::tally_csv::StopNames::new();
+        let gathered = crate::run::gather(books);
+        let built = crate::tally::build(&gathered, order.any_sheet, &coil, &names);
+        let made = if dry_run || built.rows.is_empty() {
+            Vec::new()
+        } else {
+            crate::tally::write_csvs(&built.rows, &built.lines, out, &coil).unwrap_or_default()
+        };
+        report.say(format!(
+            "機側データ集計: {}{}",
+            built.summary(),
+            match made.len() {
+                0 if dry_run => " ── 確かめるだけなのでCSVは書いていません".to_string(),
+                0 => " ── CSVは書いていません".to_string(),
+                n => format!(" ── CSV {n}本"),
+            }
+        ));
+        for (name, why) in &built.errors {
+            report.say(format!("! {name}: {why}"));
+        }
+    }
     for one in found.suspect() {
         // **ファイルには名前だけ**(どこがいくつ違うかは画面に出します)
         println!(
@@ -499,10 +571,13 @@ pub fn convert(
             None => println!("結果を書けませんでした: {}", path.display()),
         }
     }
-    if found.read_ok().len() == found.files.len() {
-        0
-    } else {
+    // 前の版(`convert.py`)と同じ返し方
+    if found.read_ok().len() != found.files.len() {
         1
+    } else if found.verified().len() != found.files.len() {
+        2
+    } else {
+        0
     }
 }
 
@@ -582,55 +657,60 @@ pub fn run(root: &Path, args: &[String]) -> Option<i32> {
             ))
         }
         "--convert" => {
-            let mut books: Vec<PathBuf> = Vec::new();
-            let mut out = PathBuf::new();
-            let mut line = String::new();
-            let mut stop_csv: Option<PathBuf> = None;
-            let mut log: Option<PathBuf> = None;
+            let mut order = Order::default();
             let mut at = 1;
             while at < args.len() {
                 let value = args.get(at + 1).cloned().unwrap_or_default();
                 match args[at].as_str() {
                     "--books" => {
-                        books.push(PathBuf::from(value));
+                        order.books.push(PathBuf::from(value));
                         at += 1;
                     }
                     "--out" => {
-                        out = PathBuf::from(value);
+                        order.out = PathBuf::from(value);
                         at += 1;
                     }
                     "--line" => {
-                        line = value;
+                        order.line = value;
                         at += 1;
                     }
                     "--stop-csv" => {
-                        stop_csv = Some(PathBuf::from(value));
+                        order.stop_csv = Some(PathBuf::from(value));
+                        at += 1;
+                    }
+                    // 参照用マスタの置き場所。**停止内訳CSVを名指ししないとき**に、
+                    // その中の `停止内訳.csv` を読みます(前の版の `--ref` と同じ)
+                    "--ref" => {
+                        if order.stop_csv.is_none() && !value.is_empty() {
+                            order.stop_csv =
+                                Some(PathBuf::from(value).join(crate::settings::STOP_CSV_NAME));
+                        }
                         at += 1;
                     }
                     "--log" => {
-                        log = Some(PathBuf::from(value));
+                        order.log = Some(PathBuf::from(value));
                         at += 1;
+                    }
+                    "--check" => order.dry_run = true,
+                    "--tally" => order.tally = true,
+                    "--any-sheet" => {
+                        order.tally = true;
+                        order.any_sheet = true;
                     }
                     other => println!("知らない指定です: {other}"),
                 }
                 at += 1;
             }
-            if out.as_os_str().is_empty() {
+            if order.out.as_os_str().is_empty() && !order.dry_run {
                 println!(
                     "使い方: ExcelCsvConverter.exe --convert --books <ブックのフォルダ> \
                      --out <出す先> [--line <ライン>] [--stop-csv <停止内訳CSV>] \
+                     [--ref <参照用マスタ>] [--check] [--tally] [--any-sheet] \
                      [--log <結果のファイル>]"
                 );
                 return Some(2);
             }
-            Some(convert(
-                root,
-                &books,
-                &out,
-                &line,
-                stop_csv.as_deref(),
-                log.as_deref(),
-            ))
+            Some(convert_order(root, &order))
         }
         _ => None,
     }
@@ -758,6 +838,53 @@ mod tests {
         // 集計が片方に無いのは**分かっていない違い**
         std::fs::write(dir.join("A").join("集計_2026-08-26_LS.csv"), "x").unwrap();
         assert_eq!(compare(&dir.join("A"), &dir.join("B"), None), 1);
+    }
+
+    /// 前の版(`convert.py`)と同じことができるか
+    #[test]
+    fn 注文の読み取り() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let books = root.join("tests").join("golden").join("books");
+        let out = 置き場所("order");
+        // `--check` は書きません(出す先が無くても通ります)
+        let code = run(
+            &root,
+            &[
+                "--convert".into(),
+                "--books".into(),
+                books.display().to_string(),
+                "--check".into(),
+            ],
+        );
+        assert_eq!(code, Some(0), "2冊とも読めて、数も合います");
+        // `--tally` と `--any-sheet` は機側データ集計も出します
+        let code = run(
+            &root,
+            &[
+                "--convert".into(),
+                "--books".into(),
+                books.display().to_string(),
+                "--out".into(),
+                out.display().to_string(),
+                "--line".into(),
+                "HVC".into(),
+                "--tally".into(),
+            ],
+        );
+        assert_eq!(code, Some(0));
+        assert!(out.join("HVC").join("集計").is_dir(), "4本組は出ます");
+        // 出す先が無ければ使い方を出して 2
+        assert_eq!(
+            run(
+                &root,
+                &[
+                    "--convert".into(),
+                    "--books".into(),
+                    books.display().to_string()
+                ]
+            ),
+            Some(2)
+        );
     }
 
     #[test]

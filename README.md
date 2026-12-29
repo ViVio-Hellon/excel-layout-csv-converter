@@ -75,12 +75,22 @@ stop.bat    バックエンドの停止
 rem フォルダごと変換する
 ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力
 
+rem 書かずに、読めるか・数が合うかだけ見る
+ExcelCsvConverter.exe --convert --books D:\2026.08 --check
+
+rem 機側データ集計(VBAと同じ転記)も出す。機側以外も読むなら --any-sheet
+ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力 --tally
+
 rem 入れる先のラインを決める(シートの呼び名から当てないとき)
 ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力 --line 機側
 
 rem 停止の「内訳」名をCSVから引く(メモ帳で直せる。マスタより先に読みます)
 ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力 ^
     --stop-csv \\サーバ\共有\停止内訳.csv
+
+rem 参照用マスタの置き場所から引く(その中の 停止内訳.csv を読みます)
+ExcelCsvConverter.exe --convert --books D:\2026.08 --out D:\出力 ^
+    --ref \\サーバ\共有\参照用マスタ
 
 rem いまの版と新しい版の出力をくらべる(docs/実物のブックで比べる.md)
 ExcelCsvConverter.exe --compare D:\比べる\いまの版 D:\比べる\新しい版 ^
