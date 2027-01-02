@@ -9,15 +9,15 @@
 # ここは窓を知りません。窓は `../src/main.rs`。
 [package]
 name = "xlcsv-core"
-version = "1.28.0"
+version = "1.29.0"
 edition = "2021"
 publish = false
 
 [dependencies]
-# 日報の処理(xlsx→明細→集計→停止分類→CSV)は **all-tools の共通部品**です。
-# ここには写しません ── 同じ計算を2か所で別々に移植しないため(docs/Rust移行_設計.md §2)。
-# **コミットで固定**します(版が勝手に動かないように)
-nippou-core = { git = "https://github.com/ViVio-Hellon/all-tools", rev = "0d50a15a5d8ae4ae420b5bd83645ca3abaa11803" }
+# 日報の処理(xlsx→明細→集計→停止分類→CSV)は **all-tools の共通部品の写し**です。
+# all-tools は非公開になるので、取りに行かずに `vendor/nippou-core` を使います。
+# **写しは直しません** ── all-tools で直して写し直します(VENDOR.md)
+nippou-core = { path = "../../vendor/nippou-core" }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
 tower = { version = "0.5", features = ["util"] }
 http = "1"
@@ -35,6 +35,8 @@ zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 encoding_rs = "0.8.44"
 
 [dev-dependencies]
+# 写しの指紋(tests/vendored.rs)
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net", "time"] }
 
 [target."cfg(windows)".dependencies]

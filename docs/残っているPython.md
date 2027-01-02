@@ -11,7 +11,7 @@
 | `bridge.py` | 窓/ブラウザ版からの呼び出しを受ける橋 | **要りません**(口は Rust の Router 1つ) |
 | `app/`(9本) | 画面の口27 | `core/src/router.rs`(+ `guard` `shell` `screen_lock`) |
 | `converter/`(29本) | 設定・ログ・仕事・取り込み・配布設定・停止内訳・板集計など | `core/src/*.rs`(`settings` `jobs` `intake` `distribution` `stop_reasons` …) |
-| `vendor/`(48本) | 日報管理ツール v3.96.0 の写し | 共通部品 `nippou-core`(all-tools、コミット固定) |
+| `vendor/`(48本) | 日報管理ツール v3.96.0 の写し | 共通部品 `nippou-core`(1.29.0 から `vendor/nippou-core` に写してあります) |
 | `tests/`(28本) | Python 側の試験と突き合わせ | Rust の試験(`cargo test`)と**正解データ**(`tests/golden`) |
 
 **Access の読み書き(cscript → VBScript → ADODB → ACE)は残しています** ──
@@ -34,6 +34,10 @@ rem 戻すなら(相談のうえで)
 git switch -c 戻す origin/python-last
 ```
 
+- **all-tools が非公開になると、この版はそのままでは作れません** ──
+  `python-last` は共通部品を all-tools から git で取りに行くためです。
+  そのときは main の `vendor/nippou-core` を置き、`src-tauri/core/Cargo.toml` の
+  `nippou-core` を `{ path = "../../vendor/nippou-core" }` に替えて作ります
 - `python-last` は **1.27.0 の最後**です(画面の口はもう Rust ですが、
   Python 側も残っていて、両方で動かせます)
 - その版では `python -m unittest discover -s tests` が通ります

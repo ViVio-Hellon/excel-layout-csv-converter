@@ -124,7 +124,7 @@ ExcelCsvConverter.exe --stop [--force]    0 = 止めた / 3 = 処理中・未保
 
 BOM付き UTF-8 なので、Windows の Excel でそのまま開けます。
 
-> **4本は共通部品 `nippou-core`(日報 4.54.5)の決まりで作ります。**
+> **4本は共通部品 `nippou-core`(日報 4.55.0)の決まりで作ります。**
 > 分類1・内訳番号99 は「その他」に数え、`集計_` には「その他(分)」の欄が
 > あります(1.25.0 から)。前の版との違いは
 > [docs/実物のブックで比べる.md](docs/実物のブックで比べる.md) にあります。
@@ -247,6 +247,7 @@ xlsx → 日報の明細 → 保存 → 集計を作り直す → CSV
 cd src-tauri
 cargo test -p xlcsv-core            # 口・業務の処理(161件)
 cargo test -p xlcsv-core --test golden   # **正解データ**と1バイト比べ
+cargo test -p xlcsv-core --test vendored # 共通部品の写しが元と同じか(VENDOR.md)
 ```
 
 Windows の Actions では、さらに次を毎回通します。
@@ -256,7 +257,7 @@ Windows の Actions では、さらに次を毎回通します。
 | 窓も含めた試験 | `cargo test --workspace` |
 | 連携契約 v1 の確認 | `contract/contract_check.ps1 -Strict`(23項目) |
 | 標準出力の確認 | `contract/stdout_probe.ps1` |
-| **画面を押して通す** | `contract/画面を押す.js`(設定の保存 → 取り込み先の選択 → 変換 → 機側データ集計 → 配布設定 → 診断) |
+| **画面を押して通す**(ブラウザ版・窓の版) | `contract/画面を押す.js`(設定の保存 → 取り込み先の選択 → 変換 → 機側データ集計 → 配布設定 → 診断) |
 | 手順どおりに動かす | `--convert` / `--compare` / `比べる.bat` |
 
 **実物のブックは置いていません** ── 作業者名も納入先も実名なので

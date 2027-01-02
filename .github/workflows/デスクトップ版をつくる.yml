@@ -228,6 +228,7 @@ jobs:
         shell: pwsh
         env:
           XLCSV_QUIET: "1"
+          XLCSV_SHOTS: ${{ github.workspace }}/画面の写真
         run: |
           $ErrorActionPreference = "Stop"
           npm --silent init -y | Out-Null
@@ -235,6 +236,19 @@ jobs:
           npx --yes playwright install --with-deps chromium
           $exe = (Resolve-Path "dist/ExcelCsvConverter-windows-$env:VERSION/ExcelCsvConverter.exe").Path
           node contract/画面を押す.js $exe
+          if ($LASTEXITCODE) { throw "ブラウザ版の画面で落ちました" }
+          # **窓の版**も、窓の中の画面へ繋いで同じところを押します
+          node contract/画面を押す.js $exe --window
+          if ($LASTEXITCODE) { throw "窓の版の画面で落ちました" }
+
+      # 中身が本当に出ているかを、人の目でも見られるように(配りません)
+      - name: 画面の写真
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screens
+          path: 画面の写真
+          retention-days: 7
 
       - name: 配るもの(フォルダまるごと)
         uses: actions/upload-artifact@v4

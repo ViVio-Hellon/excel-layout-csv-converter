@@ -2,11 +2,14 @@
   画面を押して動かす ── 変換・機側データ集計・設定の保存・取り込み先の
   選択・配布設定・診断を、**人と同じように押して**確かめます。
 
-      node contract/画面を押す.js <ExcelCsvConverter.exe>
+      node contract/画面を押す.js <ExcelCsvConverter.exe>            ブラウザ版
+      node contract/画面を押す.js <ExcelCsvConverter.exe> --window   窓の版(Windows だけ)
 
-  exe を `--browser --no-browser`(ブラウザは自分で開きません)で起こし、
-  通知の ready に入っている URL を Chromium で開きます。
-  終わったら `--stop --force` で止めます。
+  ブラウザ版: exe を `--browser --no-browser`(ブラウザは自分で開きません)で
+  起こし、通知の ready に入っている URL を Chromium で開きます。
+  窓の版: exe をそのまま起こし、**窓の中の WebView2 へ繋いで**同じところを
+  押します(試験のあいだだけ、WebView2 の調べる口を開けます)。
+  どちらも、終わったら `--stop` で止めます。
 
   **実物のブックは使いません。** 変換に入れるのは、この場で組み立てた
   作り物のブック(`tests/golden/books`)です。
@@ -18,6 +21,8 @@ const os = require("os");
 const path = require("path");
 
 const exe = process.argv[2];
+const inWindow = process.argv.includes("--window");
+const PROBE = 9333;                       // 窓の中を調べる口(試験のときだけ)
 if (!exe) { console.error("exe を渡してください"); process.exit(2); }
 
 const root = path.resolve(__dirname, "..");
@@ -27,17 +32,58 @@ const env = { ...process.env,
   XLCSV_LOCAL_DIR: path.join(work, "local"),
   XLCSV_LAUNCH_DIR: path.join(work, "launch"),
   XLCSV_QUIET: "1" };
+if (inWindow) {
+  env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${PROBE}`;
+  env.WEBVIEW2_USER_DATA_FOLDER = path.join(work, "webview2");
+}
 const outDir = path.join(work, "出力");
 const books = path.join(root, "tests", "golden", "books");
 fs.mkdirSync(outDir, { recursive: true });
 
 function say(step) { console.log(`\n=== ${step} ===`); }
 
+/** 窓の中の画面へ繋ぐ(窓が出るまで少し待ちます) */
+async function openWindow() {
+  let last = null;
+  for (let n = 0; n < 60; n += 1) {
+    try {
+      const browser = await chromium.connectOverCDP(`http://127.0.0.1:${PROBE}`);
+      const page = browser.contexts().flatMap((c) => c.pages())
+        .find((p) => p.url().startsWith("http://app.localhost"));
+      if (page) { return { browser, page }; }
+      await browser.close();
+      last = new Error("窓の中に画面がありません");
+    } catch (e) { last = e; }
+    await new Promise((done) => setTimeout(done, 500));
+  }
+  throw last;
+}
+
+/** どのタブも、押すと中身が出るか */
+async function eachTab(page) {
+  say("タブを1つずつ押す");
+  for (const name of ["convert", "tally", "plate", "flash", "settings"]) {
+    await page.click(`#tab-${name}`);
+    await page.waitForSelector(`#panel-${name}`, { state: "visible", timeout: 10000 });
+    const text = (await page.innerText(`#panel-${name}`)).trim();
+    const styled = await page.evaluate(() => document.styleSheets.length);
+    if (text.length < 20 || !styled) throw new Error(`${name} の中身が出ていません`);
+    console.log(`${name}: ${text.length} 文字`);
+    if (process.env.XLCSV_SHOTS) {
+      fs.mkdirSync(process.env.XLCSV_SHOTS, { recursive: true });
+      await page.screenshot({ path: path.join(process.env.XLCSV_SHOTS,
+        `${inWindow ? "window" : "browser"}-${name}.png`) });
+    }
+  }
+}
+
 async function main() {
-  say("起動(ブラウザ版・ランチャー管理下)");
-  const tool = spawn(exe, ["--browser", "--no-browser", "--launcher-protocol", "1"],
+  say(inWindow ? "起動(窓の版・ランチャー管理下)" : "起動(ブラウザ版・ランチャー管理下)");
+  const how = inWindow ? [] : ["--browser", "--no-browser"];
+  const tool = spawn(exe, [...how, "--launcher-protocol", "1"],
     { env, stdio: ["ignore", "pipe", "inherit"] });
   let url = "";
+  let ready = false;
   tool.stdout.setEncoding("utf8");
   for await (const chunk of tool.stdout) {
     for (const line of chunk.split(/\r?\n/)) {
@@ -45,22 +91,36 @@ async function main() {
       console.log("通知:", line);
       try {
         const found = JSON.parse(line);
-        if (found.event === "ready" && found.url) { url = found.url; }
+        if (found.event === "ready") { ready = true; url = found.url || ""; }
         if (found.event === "error") { throw new Error(`起動できません: ${line}`); }
       } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
     }
-    if (url) break;
+    if (ready) break;
   }
-  if (!url) throw new Error("ready が来ません");
-  console.log("URL:", url);
+  if (!ready || (!inWindow && !url)) throw new Error("ready が来ません");
 
-  const browser = await chromium.launch();
-  const page = await browser.newPage();
+  let browser, page;
+  if (inWindow) {
+    ({ browser, page } = await openWindow());
+  } else {
+    browser = await chromium.launch();
+    page = await browser.newPage();
+  }
   const problems = [];
   page.on("pageerror", (e) => problems.push(`画面で例外: ${e.message}`));
   page.on("console", (m) => { if (m.type() === "error") problems.push(`画面の誤り: ${m.text()}`); });
-  await page.goto(url, { waitUntil: "domcontentloaded" });
+  // 窓は開いたときの画面をそのまま使い、読み直しても出ることも見ます
+  if (inWindow) { await page.reload({ waitUntil: "domcontentloaded" }); }
+  else { await page.goto(url, { waitUntil: "domcontentloaded" }); }
+  console.log("画面:", page.url());
   await page.waitForSelector("#tab-settings", { timeout: 30000 });
+  await page.waitForSelector("#gate", { state: "hidden", timeout: 30000 });
+  await page.waitForFunction(() => !document.body.classList.contains("booting"),
+    null, { timeout: 30000 });
+  const desktop = await page.evaluate(() => document.body.classList.contains("desktop"));
+  if (desktop !== inWindow) throw new Error(`窓かどうかの見分けが違います: ${desktop}`);
+
+  await eachTab(page);
 
   say("設定の保存");
   await page.click("#tab-settings");
@@ -135,7 +195,7 @@ async function main() {
   const stopped = spawnSync(exe, ["--stop"], { encoding: "utf8", env });
   console.log("停止:", stopped.status, stopped.stdout.trim());
   if (stopped.status !== 0) throw new Error(`止まるはずです: ${stopped.stdout}`);
-  await browser.close();
+  await browser.close().catch(() => {});       // 窓の版は、もう閉じています
 
   if (problems.length) {
     console.error("画面の誤り:\n" + problems.join("\n"));

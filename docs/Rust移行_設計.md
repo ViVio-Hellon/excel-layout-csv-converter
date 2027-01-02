@@ -63,6 +63,9 @@ ViVio-Hellon/excel-layout-csv-converter
   src-tauri/core/            ← 画面の口・板集計・機側データ集計 …
 ```
 
+> 1.29.0 から、組み込み方は git の依存ではなく**写し**(`vendor/nippou-core`)です。
+> 直すのは all-tools だけ、は変わりません(`VENDOR.md`)。
+
 同じ計算を2か所で別々に移植すると、**ずれても数は出てしまいます**
 (`VENDOR.md` の理由がそのまま当てはまります)。いま Python で
 `vendor/` を呼んでいるところは、**共通部品ができるまで Python のまま**
