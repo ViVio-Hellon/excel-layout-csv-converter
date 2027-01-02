@@ -238,13 +238,15 @@ jobs:
           node contract/画面を押す.js $exe
           if ($LASTEXITCODE) { throw "ブラウザ版の画面で落ちました" }
           # **窓の版**も、窓の中の画面へ繋いで同じところを押します
-          # (管理者で動く Actions では、WebView2 が環境変数の指定を読まないので、
+          # (管理者で動く Actions では、環境変数で指定しても WebView2 に効かないので、
           #  使い捨ての機械の登録簿に、この試験のあいだだけ書きます)
           $key = "HKLM:\SOFTWARE\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments"
           New-Item -Path $key -Force | Out-Null
           New-ItemProperty -Path $key -Name "ExcelCsvConverter.exe" -Value "--remote-debugging-port=9333" -Force | Out-Null
           node contract/画面を押す.js $exe --window
-          if ($LASTEXITCODE) { throw "窓の版の画面で落ちました" }
+          $code = $LASTEXITCODE
+          Remove-Item $key -Recurse
+          if ($code) { throw "窓の版の画面で落ちました" }
 
       # 中身が本当に出ているかを、人の目でも見られるように(配りません)
       - name: 画面の写真

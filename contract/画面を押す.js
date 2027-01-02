@@ -33,6 +33,7 @@ const env = { ...process.env,
   XLCSV_LAUNCH_DIR: path.join(work, "launch"),
   XLCSV_QUIET: "1" };
 if (inWindow) {
+  // 管理者で動かすと効きません。そのときは登録簿(HKLM)で指定します(Actions の段を参照)
   env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = `--remote-debugging-port=${PROBE}`;
   env.WEBVIEW2_USER_DATA_FOLDER = path.join(work, "webview2");
 }
