@@ -192,6 +192,8 @@ async function main() {
   if (!/ローカル領域/.test(diag)) throw new Error("診断の中身が足りません");
   console.log("診断は出ました");
 
+  // ここから先は止めるので、画面が「繋がらない」と言うのは当たり前です
+  const found = [...problems];
   say("状態と停止(連携契約 v1 §5・§6)");
   const asked = spawnSync(exe, ["--status", "--text"], { encoding: "utf8", env });
   console.log("状態:", asked.status, asked.stdout.trim());
@@ -201,8 +203,8 @@ async function main() {
   if (stopped.status !== 0) throw new Error(`止まるはずです: ${stopped.stdout}`);
   await browser.close().catch(() => {});       // 窓の版は、もう閉じています
 
-  if (problems.length) {
-    console.error("画面の誤り:\n" + problems.join("\n"));
+  if (found.length) {
+    console.error("画面の誤り:\n" + found.join("\n"));
     process.exit(1);
   }
   console.log("\n画面の操作は、ぜんぶ通りました。");
