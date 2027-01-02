@@ -56,6 +56,10 @@ async function openWindow() {
     } catch (e) { last = e; }
     await new Promise((done) => setTimeout(done, 500));
   }
+  const seen = spawnSync("powershell", ["-NoProfile", "-Command",
+    "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe' or Name='ExcelCsvConverter.exe'\""
+    + " | ForEach-Object { $_.CommandLine }"], { encoding: "utf8" });
+  console.error("窓の中へ繋げません。動いているもの:\n" + seen.stdout);
   throw last;
 }
 
